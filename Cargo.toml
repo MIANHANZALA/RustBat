@@ -26,7 +26,6 @@ edition = "2024"
 license = "Apache-2.0"
 rust-version = "1.92"
 repository = "https://github.com/MIANHANZALA/RustBat"
-homepage = "https://github.com/MIANHANZALA/RustBat"
 description = "A modern, open-source PDF reader and editor for Windows, built with Rust. Fast, private and lightweight."
 authors = ["MIANHANZALA", "RustBat Contributors"]
 keywords = ["pdf", "pdf-reader", "pdf-editor", "windows", "iced"]

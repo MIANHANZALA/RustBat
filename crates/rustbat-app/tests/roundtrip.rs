@@ -142,7 +142,15 @@ fn pkcs7_signature_round_trip_checks_field_certificate_and_tampering() {
     let key_path = root.join("key.pem");
     let cert_path = root.join("cert.pem");
     let output = match std::process::Command::new("openssl")
-        .args(["req", "-x509", "-newkey", "rsa:2048", "-keyout"])
+        .args([
+            "req",
+            "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-keyout",
+        ])
         .arg(&key_path)
         .args(["-out"])
         .arg(&cert_path)
