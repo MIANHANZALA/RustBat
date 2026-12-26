@@ -1,0 +1,17 @@
+[package]
+name = "rustbat-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+iced = { version = "0.14.0", default-features = false, features = ["tiny-skia", "svg", "image", "canvas", "tokio"] }
+rustbat-design = { path = "../rustbat-design" }
+rustbat-pdf = { path = "../rustbat-pdf" }
+rustbat-render = { path = "../rustbat-render" }
+rustbat-search = { path = "../rustbat-search" }
+rustbat-annotations = { path = "../rustbat-annotations" }
+
+[lints]
+workspace = true

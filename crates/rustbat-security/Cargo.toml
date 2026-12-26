@@ -1,0 +1,17 @@
+[package]
+name = "rustbat-security"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+lopdf = "0.48.0"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+
+[dev-dependencies]
+rustbat-pdf = { path = "../rustbat-pdf" }
+
+[lints]
+workspace = true

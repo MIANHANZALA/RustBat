@@ -1,0 +1,47 @@
+[package]
+name = "rustbat-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+build = "build.rs"
+
+[dependencies]
+iced = { version = "0.14.0", default-features = false, features = ["wgpu", "tiny-skia", "svg", "image", "tokio"] }
+lopdf = "0.48.0"
+png = "0.18"
+rfd = "0.18.0"
+rustbat-core = { path = "../rustbat-core" }
+rustbat-storage = { path = "../rustbat-storage" }
+rustbat-design = { path = "../rustbat-design" }
+rustbat-ui = { path = "../rustbat-ui" }
+rustbat-pdf = { path = "../rustbat-pdf" }
+rustbat-render = { path = "../rustbat-render" }
+rustbat-batch = { path = "../rustbat-batch" }
+rustbat-convert = { path = "../rustbat-convert" }
+rustbat-editor = { path = "../rustbat-editor" }
+rustbat-forms = { path = "../rustbat-forms" }
+rustbat-ocr = { path = "../rustbat-ocr" }
+rustbat-platform = { path = "../rustbat-platform" }
+rustbat-security = { path = "../rustbat-security" }
+rustbat-signatures = { path = "../rustbat-signatures" }
+
+[build-dependencies]
+winresource = "0.1.34"
+
+[dev-dependencies]
+rustbat-annotations = { path = "../rustbat-annotations" }
+rustbat-search = { path = "../rustbat-search" }
+
+[[bin]]
+name = "rustbat"
+path = "src/main.rs"
+
+[lints]
+workspace = true

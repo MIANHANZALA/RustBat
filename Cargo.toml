@@ -1,0 +1,44 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/rustbat-core",
+    "crates/rustbat-storage",
+    "crates/rustbat-design",
+    "crates/rustbat-ui",
+    "crates/rustbat-pdf",
+    "crates/rustbat-render",
+    "crates/rustbat-editor",
+    "crates/rustbat-annotations",
+    "crates/rustbat-forms",
+    "crates/rustbat-signatures",
+    "crates/rustbat-convert",
+    "crates/rustbat-ocr",
+    "crates/rustbat-search",
+    "crates/rustbat-security",
+    "crates/rustbat-platform",
+    "crates/rustbat-batch",
+    "crates/rustbat-app",
+]
+
+[workspace.package]
+version = "1.0.0-rc.1"
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.92"
+repository = "https://github.com/MIANHANZALA/RustBat"
+homepage = "https://github.com/MIANHANZALA/RustBat"
+description = "A modern, open-source PDF reader and editor for Windows, built with Rust. Fast, private and lightweight."
+authors = ["MIANHANZALA", "RustBat Contributors"]
+keywords = ["pdf", "pdf-reader", "pdf-editor", "windows", "iced"]
+categories = ["gui", "multimedia", "text-processing"]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
