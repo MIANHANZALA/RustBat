@@ -14,7 +14,7 @@ serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
 spki = "0.7"
 thiserror = "2"
-x509-cert = "0.2"
+x509-cert = "0.3"
 
 [dev-dependencies]
 rcgen = "0.13"
