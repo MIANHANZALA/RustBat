@@ -3901,7 +3901,7 @@ name = "rustbat-signatures"
 version = "1.0.0-rc.2"
 dependencies = [
  "cms",
- "const-oid 0.9.6",
+ "const-oid 0.10.3",
  "der",
  "p256",
  "rcgen",
