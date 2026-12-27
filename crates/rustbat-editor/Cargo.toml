@@ -6,9 +6,11 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+fontdb = "0.23.0"
 lopdf = "0.48.0"
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
+ttf-parser = "0.25.1"
 
 [dev-dependencies]
 rustbat-pdf = { path = "../rustbat-pdf" }

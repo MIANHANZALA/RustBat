@@ -17,8 +17,11 @@ use rustbat_convert::{
 use rustbat_core::{config::AppConfig, logging, panic as rb_panic, paths::AppPaths};
 use rustbat_design::motion;
 use rustbat_editor::{
-    EditorHistory, WatermarkColor, add_page_numbers, add_watermark, delete_page, duplicate_page,
-    insert_text_box, reorder_pages, rotate_page,
+    EditorHistory, InstalledFont, TextAlign, TextFontFamily, TextStyle, WatermarkColor,
+    add_page_numbers, add_watermark, apply_inline_region_edit, delete_page, duplicate_page,
+    edit_text_line_in_place, extract_clickable_text_lines, extract_editable_page_text,
+    insert_styled_text_box, list_installed_pc_fonts, reorder_pages, replace_page_text_styled,
+    rewrite_page_text_styled, rotate_page,
 };
 use rustbat_pdf::{PdfDocument, create_test_pdf};
 use rustbat_render::{AsyncRenderPool, RenderRequest};
@@ -142,6 +145,7 @@ struct App {
     last_status: Option<String>,
     status_expires_at: Option<std::time::Instant>,
     ctrl_held: bool,
+    installed_fonts: Vec<InstalledFont>,
 }
 
 impl App {
@@ -307,7 +311,7 @@ impl App {
                     };
                     ui
                 },
-                cli,
+                cli: cli.clone(),
                 capture_queue,
                 capture_index: 0,
                 window_id: None,
@@ -326,6 +330,11 @@ impl App {
                 last_status: None,
                 status_expires_at: None,
                 ctrl_held: false,
+                installed_fonts: if cli.parity_fixture {
+                    Vec::new()
+                } else {
+                    list_installed_pc_fonts()
+                },
             },
             init_task,
         )
@@ -591,11 +600,65 @@ impl App {
                 Task::none()
             }
             AppMsg::Ui(Message::InsertTextBox) => {
+                let style = self.current_edit_style();
+                let draft = self.ui.edit_text_content.text();
+                let content = if draft.trim().is_empty() {
+                    "Text".to_string()
+                } else {
+                    draft
+                };
                 self.apply_editor_op("Insert text box", |doc, idx| {
-                    insert_text_box(doc, idx, 72.0, 720.0, "Text", 14.0, [220, 25, 56])
+                    insert_styled_text_box(doc, idx, 72.0, 700.0, 468.0, &content, style)
                         .map_err(|e| e.to_string())?;
                     Ok(idx)
                 });
+                Task::none()
+            }
+            AppMsg::Ui(Message::LoadPageTextToEditor) => {
+                self.load_active_page_text_into_editor();
+                Task::none()
+            }
+            AppMsg::Ui(Message::ApplyPageTextEdit) => {
+                let style = self.current_edit_style();
+                let full_text = self.ui.edit_text_content.text();
+                self.apply_editor_op("Edit page text", |doc, idx| {
+                    rewrite_page_text_styled(doc, idx, &full_text, style)
+                        .map_err(|e| e.to_string())?;
+                    Ok(idx)
+                });
+                Task::none()
+            }
+            AppMsg::Ui(Message::ReplacePageTextEdit) => {
+                let style = self.current_edit_style();
+                let find = self.ui.edit_find.clone();
+                let replace = self.ui.edit_replace.clone();
+                if find.is_empty() {
+                    self.ui.status_message = Some("Enter text to find before replacing".into());
+                    return Task::none();
+                }
+                self.apply_editor_op("Replace text", |doc, idx| {
+                    replace_page_text_styled(doc, idx, &find, &replace, style)
+                        .map_err(|e| e.to_string())?;
+                    Ok(idx)
+                });
+                self.load_active_page_text_into_editor();
+                Task::none()
+            }
+            AppMsg::Ui(Message::SetWorkspaceMode(rustbat_ui::WorkspaceMode::Edit)) => {
+                self.ui
+                    .update(Message::SetWorkspaceMode(rustbat_ui::WorkspaceMode::Edit));
+                self.load_active_page_text_into_editor();
+                Task::none()
+            }
+            AppMsg::Ui(Message::CommitInlineEdit)
+            | AppMsg::Ui(Message::CanvasAction(
+                rustbat_ui::canvas_overlay::CanvasAction::CommitInlineEdit,
+            )) => {
+                self.commit_active_inline_edit();
+                Task::none()
+            }
+            AppMsg::Ui(Message::CancelInlineEdit) => {
+                self.ui.inline_edit = None;
                 Task::none()
             }
             AppMsg::Ui(Message::AddWatermark) => {
@@ -837,15 +900,22 @@ impl App {
                     .tabs
                     .get(self.ui.active_tab)
                     .map(|tab| tab.page_index);
+                let previous_tab = self.ui.active_tab;
                 self.ui.update(m);
-                if self
+                let page_changed = self
                     .ui
                     .tabs
                     .get(self.ui.active_tab)
                     .map(|tab| tab.page_index)
-                    != previous_page
-                {
+                    != previous_page;
+                let tab_changed = self.ui.active_tab != previous_tab;
+                if page_changed {
                     self.prefetch_adjacent_pages();
+                }
+                if (page_changed || tab_changed)
+                    && self.ui.workspace_mode == rustbat_ui::WorkspaceMode::Edit
+                {
+                    self.load_active_page_text_into_editor();
                 }
                 self.persist_session();
                 Task::none()
@@ -1882,6 +1952,7 @@ impl App {
             tab.pdf_bytes = Some(Arc::new(out));
             tab.page_count = page_count;
             tab.page_index = new_page.min(page_count.saturating_sub(1));
+            tab.page_thumbnails.remove(&tab.page_index);
             tab.dirty = true;
         }
         self.ui.re_render_active_page();
@@ -1902,6 +1973,126 @@ impl App {
             return;
         }
         self.ui.status_message = Some(format!("{op_name} applied (Ctrl+S to save)"));
+    }
+
+    fn commit_active_inline_edit(&mut self) {
+        let Some(inline) = self.ui.inline_edit.take() else {
+            return;
+        };
+        let style = self.current_edit_style();
+        let op_name = if inline.text.is_empty() {
+            "Delete text line"
+        } else {
+            "Edit page text"
+        };
+        self.apply_editor_op(op_name, |doc, idx| {
+            if !inline.op_indices.is_empty() {
+                edit_text_line_in_place(
+                    doc,
+                    idx,
+                    &inline.op_indices,
+                    inline.origin_pdf,
+                    inline.width_pt,
+                    &inline.text,
+                    style.clone(),
+                )
+                .map_err(|e| e.to_string())?;
+            } else {
+                apply_inline_region_edit(doc, idx, inline.norm_rect, &inline.text, style.clone())
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(idx)
+        });
+        self.load_active_page_text_into_editor();
+    }
+
+    fn current_edit_style(&self) -> TextStyle {
+        const COLORS: [[u8; 3]; 6] = [
+            [20, 22, 26],
+            [100, 104, 116],
+            [220, 25, 56],
+            [37, 99, 235],
+            [22, 163, 74],
+            [124, 58, 237],
+        ];
+        let custom_font_path = self.ui.selected_pc_font.as_deref().and_then(|family| {
+            self.installed_fonts
+                .iter()
+                .find(|f| f.family == family)
+                .and_then(|f| f.variant_path(self.ui.edit_bold, self.ui.edit_italic))
+                .map(std::path::Path::to_path_buf)
+        });
+        TextStyle {
+            family: match self.ui.edit_font_family {
+                1 => TextFontFamily::Times,
+                2 => TextFontFamily::Courier,
+                _ => TextFontFamily::Helvetica,
+            },
+            size_pt: f32::from(self.ui.edit_font_size.clamp(8, 72)),
+            bold: self.ui.edit_bold,
+            italic: self.ui.edit_italic,
+            underline: self.ui.edit_underline,
+            rgb: COLORS[self.ui.edit_color_idx.min(5)],
+            align: match self.ui.edit_align {
+                1 => TextAlign::Center,
+                2 => TextAlign::Right,
+                _ => TextAlign::Left,
+            },
+            line_height_factor: 1.35,
+            custom_font_path,
+        }
+    }
+
+    fn load_active_page_text_into_editor(&mut self) {
+        if self.ui.installed_fonts.is_empty() && !self.installed_fonts.is_empty() {
+            self.ui.installed_fonts = self
+                .installed_fonts
+                .iter()
+                .map(|f| f.family.clone())
+                .collect();
+        }
+        let Some(tab) = self.ui.tabs.get(self.ui.active_tab) else {
+            self.ui.page_text_lines.clear();
+            return;
+        };
+        let Some(bytes) = tab.pdf_bytes.as_deref() else {
+            self.ui.page_text_lines.clear();
+            return;
+        };
+        let page_index = tab.page_index;
+        match lopdf::Document::load_mem(bytes) {
+            Ok(doc) => {
+                self.ui.page_text_lines = extract_clickable_text_lines(&doc, page_index)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|l| rustbat_ui::canvas_overlay::ClickableTextLine {
+                        text: l.text,
+                        norm_rect: l.norm_rect,
+                        font_size_pt: l.font_size_pt,
+                        op_indices: l.op_indices,
+                        origin_pdf: l.origin_pdf,
+                        width_pt: l.width_pt,
+                        font_family: l.font_family,
+                        bold: l.bold,
+                        italic: l.italic,
+                        rgb: l.rgb,
+                    })
+                    .collect();
+                match extract_editable_page_text(&doc, page_index) {
+                    Ok(extracted) => {
+                        self.ui.edit_text_content =
+                            iced::widget::text_editor::Content::with_text(&extracted);
+                    }
+                    Err(err) => {
+                        self.ui.status_message = Some(format!("Could not read page text: {err}"));
+                    }
+                }
+            }
+            Err(err) => {
+                self.ui.page_text_lines.clear();
+                self.ui.status_message = Some(format!("Could not read page text: {err}"));
+            }
+        }
     }
 
     fn move_active_page(&mut self, delta: isize) {

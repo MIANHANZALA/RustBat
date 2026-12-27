@@ -1,7 +1,7 @@
 [Setup]
 AppId={{9F2B4E1A-6C8D-4B3A-A1E7-5D2C9F0B8E41}
 AppName=RustBat
-AppVersion=1.0.0-rc.1
+AppVersion=1.0.0-rc.2
 DefaultDirName={autopf}\RustBat
 DefaultGroupName=RustBat
 PrivilegesRequired=lowest

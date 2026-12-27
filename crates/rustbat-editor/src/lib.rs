@@ -2,6 +2,13 @@
 
 use lopdf::{Document, Object, ObjectId, content::Content, dictionary};
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+pub mod fonts_and_lines;
+pub use fonts_and_lines::{
+    EditableTextLine, InstalledFont, embed_truetype_font, extract_clickable_text_lines,
+    list_installed_pc_fonts,
+};
 
 /// Color used by [`add_watermark`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,6 +133,80 @@ pub enum TextAlign {
     Left,
     Center,
     Right,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextFontFamily {
+    Helvetica,
+    Times,
+    Courier,
+}
+
+impl TextFontFamily {
+    #[must_use]
+    pub fn pdf_base_font(self, bold: bool, italic: bool) -> &'static str {
+        match (self, bold, italic) {
+            (Self::Helvetica, false, false) => "Helvetica",
+            (Self::Helvetica, true, false) => "Helvetica-Bold",
+            (Self::Helvetica, false, true) => "Helvetica-Oblique",
+            (Self::Helvetica, true, true) => "Helvetica-BoldOblique",
+            (Self::Times, false, false) => "Times-Roman",
+            (Self::Times, true, false) => "Times-Bold",
+            (Self::Times, false, true) => "Times-Italic",
+            (Self::Times, true, true) => "Times-BoldItalic",
+            (Self::Courier, false, false) => "Courier",
+            (Self::Courier, true, false) => "Courier-Bold",
+            (Self::Courier, false, true) => "Courier-Oblique",
+            (Self::Courier, true, true) => "Courier-BoldOblique",
+        }
+    }
+
+    #[must_use]
+    pub fn pdf_resource_name(self, bold: bool, italic: bool) -> &'static [u8] {
+        match (self, bold, italic) {
+            (Self::Helvetica, false, false) => b"RBHelv",
+            (Self::Helvetica, true, false) => b"RBHelvB",
+            (Self::Helvetica, false, true) => b"RBHelvI",
+            (Self::Helvetica, true, true) => b"RBHelvBI",
+            (Self::Times, false, false) => b"RBTimes",
+            (Self::Times, true, false) => b"RBTimesB",
+            (Self::Times, false, true) => b"RBTimesI",
+            (Self::Times, true, true) => b"RBTimesBI",
+            (Self::Courier, false, false) => b"RBCour",
+            (Self::Courier, true, false) => b"RBCourB",
+            (Self::Courier, false, true) => b"RBCourI",
+            (Self::Courier, true, true) => b"RBCourBI",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextStyle {
+    pub family: TextFontFamily,
+    pub size_pt: f32,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub rgb: [u8; 3],
+    pub align: TextAlign,
+    pub line_height_factor: f32,
+    pub custom_font_path: Option<PathBuf>,
+}
+
+impl Default for TextStyle {
+    fn default() -> Self {
+        Self {
+            family: TextFontFamily::Helvetica,
+            size_pt: 12.0,
+            bold: false,
+            italic: false,
+            underline: false,
+            rgb: [20, 22, 26],
+            align: TextAlign::Left,
+            line_height_factor: 1.35,
+            custom_font_path: None,
+        }
+    }
 }
 
 /// Encode text for a PDF font using WinAnsiEncoding, rejecting unsupported characters.
@@ -911,10 +992,494 @@ fn append_stream(doc: &mut Document, page_id: ObjectId, bytes: Vec<u8>) -> Resul
 }
 
 fn ensure_helvetica(doc: &mut Document, page_id: ObjectId) -> Result<Vec<u8>> {
-    let font_id = doc.add_object(dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica", "Encoding" => "WinAnsiEncoding" });
-    let name = b"RBHelvetica".to_vec();
+    ensure_standard_font(doc, page_id, TextFontFamily::Helvetica, false, false)
+}
+
+/// Register (or reuse) one of the 12 standard PDF Base-14 WinAnsi fonts on a page.
+pub fn ensure_standard_font(
+    doc: &mut Document,
+    page_id: ObjectId,
+    family: TextFontFamily,
+    bold: bool,
+    italic: bool,
+) -> Result<Vec<u8>> {
+    let base_font = family.pdf_base_font(bold, italic);
+    let name = family.pdf_resource_name(bold, italic).to_vec();
+    let font_id = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => base_font,
+        "Encoding" => "WinAnsiEncoding",
+    });
     set_resource(doc, page_id, b"Font", &name, Object::Reference(font_id))?;
     Ok(name)
+}
+
+/// Normalize Unicode punctuation, ligatures, and spaces for WinAnsiEncoding without emitting `?`.
+pub fn normalize_for_winansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\u{FB00}' => out.push_str("ff"),
+            '\u{FB01}' => out.push_str("fi"),
+            '\u{FB02}' => out.push_str("fl"),
+            '\u{FB03}' => out.push_str("ffi"),
+            '\u{FB04}' => out.push_str("ffl"),
+            '\u{00A0}' | '\u{2002}'..='\u{200A}' | '\u{202F}' | '\u{205F}' => out.push(' '),
+            '\u{2010}'..='\u{2012}' | '\u{2212}' => out.push('-'),
+            '\u{25CF}' | '\u{25AA}' | '\u{25E6}' => out.push('\u{2022}'),
+            '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}' | '\u{00AD}' | '\u{FFFD}' => {}
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Encode text for WinAnsiEncoding, normalizing ligatures/spaces and dropping unmapped glyphs.
+pub fn encode_winansi_lossy(text: &str) -> Vec<u8> {
+    let normalized = normalize_for_winansi(text);
+    let mut out = Vec::with_capacity(normalized.len());
+    for ch in normalized.chars() {
+        if let Ok(bytes) = encode_winansi(&ch.to_string()) {
+            out.extend_from_slice(&bytes);
+        }
+    }
+    out
+}
+
+/// Edit a single PDF text line **in place** without white-out patches or touching other lines:
+/// removes ONLY the text-showing operations at `op_indices` and writes `new_text` at the exact
+/// original PDF baseline `origin_pdf = [x, y_base]` using `style` (including embedded PC fonts).
+pub fn edit_text_line_in_place(
+    doc: &mut Document,
+    page_index: usize,
+    op_indices: &[usize],
+    origin_pdf: [f32; 2],
+    max_width_pt: f32,
+    new_text: &str,
+    style: TextStyle,
+) -> Result<()> {
+    if op_indices.is_empty() || !style.size_pt.is_finite() || style.size_pt <= 0.0 {
+        return Err(EditorError::InvalidPageSize);
+    }
+    let page_id = checked_page(doc, page_index)?;
+    let bytes = doc.get_page_content(page_id);
+    let mut content = Content::decode(&bytes).map_err(|e| EditorError::Pdf(e.to_string()))?;
+    let remove: std::collections::HashSet<usize> = op_indices.iter().copied().collect();
+    content.operations = content
+        .operations
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, op)| (!remove.contains(&i)).then_some(op))
+        .collect();
+    let mut out = content
+        .encode()
+        .map_err(|e| EditorError::Pdf(e.to_string()))?;
+    if !new_text.is_empty() {
+        let font = ensure_style_font(doc, page_id, &style)?;
+        let name = String::from_utf8_lossy(&font);
+        let (pw, _) = page_dimensions(doc, page_id).unwrap_or((612.0, 792.0));
+        let eff_w = if max_width_pt >= 160.0 {
+            max_width_pt
+        } else {
+            (pw as f32 - origin_pdf[0] - 36.0)
+                .max(max_width_pt)
+                .max(72.0)
+        };
+        out.push(b'\n');
+        out.extend_from_slice(&build_styled_text_stream(
+            &name,
+            origin_pdf[0],
+            origin_pdf[1],
+            eff_w,
+            new_text,
+            &style,
+        ));
+    }
+    let stream_id = doc.add_object(lopdf::Stream::new(lopdf::Dictionary::new(), out));
+    doc.get_object_mut(page_id)
+        .and_then(Object::as_dict_mut)
+        .map_err(|e| EditorError::Pdf(e.to_string()))?
+        .set("Contents", Object::Reference(stream_id));
+    Ok(())
+}
+
+/// Erase a rectangular region on a page (`norm_rect = [x1, y1, x2, y2]` in top-left `0..=1`
+/// coordinates) with an opaque white fill and optionally draw styled replacement text inside it.
+pub fn apply_inline_region_edit(
+    doc: &mut Document,
+    page_index: usize,
+    norm_rect: [f32; 4],
+    new_text: &str,
+    style: TextStyle,
+) -> Result<()> {
+    if !style.size_pt.is_finite()
+        || style.size_pt <= 0.0
+        || style.line_height_factor <= 0.0
+        || norm_rect.iter().any(|v| !v.is_finite())
+    {
+        return Err(EditorError::InvalidPageSize);
+    }
+    let page_id = checked_page(doc, page_index)?;
+    let (w, h) = page_dimensions(doc, page_id).unwrap_or((612.0, 792.0));
+    let x1 = norm_rect[0].min(norm_rect[2]).clamp(0.0, 1.0);
+    let x2 = norm_rect[0].max(norm_rect[2]).clamp(0.0, 1.0);
+    let y1 = norm_rect[1].min(norm_rect[3]).clamp(0.0, 1.0);
+    let y2 = norm_rect[1].max(norm_rect[3]).clamp(0.0, 1.0);
+    let rx = x1 * w as f32;
+    let rw = ((x2 - x1) * w as f32).max(12.0);
+    let ry_top = (1.0 - y1) * h as f32;
+    let ry_bottom = (1.0 - y2) * h as f32;
+    let rh = (ry_top - ry_bottom).max(10.0);
+
+    let mut stream =
+        format!("q 1 1 1 rg {rx:.2} {ry_bottom:.2} {rw:.2} {rh:.2} re f Q\n").into_bytes();
+    if !new_text.is_empty() {
+        let font = ensure_style_font(doc, page_id, &style)?;
+        let name = String::from_utf8_lossy(&font);
+        let y_text_top = (ry_top - style.size_pt * 0.9).max(ry_bottom);
+        stream.extend_from_slice(&build_styled_text_stream(
+            &name, rx, y_text_top, rw, new_text, &style,
+        ));
+    }
+    append_stream(doc, page_id, stream)
+}
+
+fn ensure_style_font(doc: &mut Document, page_id: ObjectId, style: &TextStyle) -> Result<Vec<u8>> {
+    if let Some(path) = style.custom_font_path.as_deref()
+        && let Ok(name) = embed_truetype_font(doc, page_id, path)
+    {
+        return Ok(name);
+    }
+    ensure_standard_font(doc, page_id, style.family, style.bold, style.italic)
+}
+
+/// Extract editable plain text from a 0-based page.
+pub fn extract_editable_page_text(doc: &Document, page_index: usize) -> Result<String> {
+    let page_id = checked_page(doc, page_index)?;
+    let page_num = *doc
+        .get_pages()
+        .iter()
+        .find_map(|(n, id)| (*id == page_id).then_some(n))
+        .ok_or(EditorError::PageOutOfRange(page_index))?;
+    let raw = doc
+        .extract_text(&[page_num])
+        .map_err(|e| EditorError::Pdf(e.to_string()))?;
+    Ok(raw.replace("\r\n", "\n").replace('\r', "\n"))
+}
+
+fn wrap_encoded_lines(encoded: &[u8], max_width_pt: f32, font_size_pt: f32) -> Vec<Vec<u8>> {
+    let avg_char_w = (font_size_pt * 0.56).max(2.0);
+    let max_chars = ((max_width_pt / avg_char_w).floor() as usize).max(1);
+    let mut lines: Vec<Vec<u8>> = Vec::new();
+    for paragraph in encoded.split(|b| *b == b'\n') {
+        if paragraph.is_empty() {
+            lines.push(Vec::new());
+            continue;
+        }
+        let mut line: Vec<u8> = Vec::new();
+        for word in paragraph.split(|b| *b == b' ').filter(|w| !w.is_empty()) {
+            if !line.is_empty() && line.len() + 1 + word.len() > max_chars {
+                lines.push(std::mem::take(&mut line));
+            }
+            if word.len() > max_chars {
+                let mut offset = 0;
+                while offset < word.len() {
+                    if !line.is_empty() {
+                        lines.push(std::mem::take(&mut line));
+                    }
+                    let end = (offset + max_chars).min(word.len());
+                    line.extend_from_slice(&word[offset..end]);
+                    offset = end;
+                }
+            } else {
+                if !line.is_empty() {
+                    line.push(b' ');
+                }
+                line.extend_from_slice(word);
+            }
+        }
+        lines.push(line);
+    }
+    if lines.is_empty() {
+        lines.push(Vec::new());
+    }
+    lines
+}
+
+fn build_styled_text_stream(
+    font_name: &str,
+    x_pt: f32,
+    y_top_pt: f32,
+    max_width_pt: f32,
+    text: &str,
+    style: &TextStyle,
+) -> Vec<u8> {
+    let normalized = text
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\t', "    ");
+    let encoded = encode_winansi_lossy(&normalized);
+    let lines = wrap_encoded_lines(&encoded, max_width_pt, style.size_pt);
+    let line_h = style.size_pt * style.line_height_factor;
+    let avg_char_w = style.size_pt * 0.56;
+    let r = style.rgb[0] as f32 / 255.0;
+    let g = style.rgb[1] as f32 / 255.0;
+    let b = style.rgb[2] as f32 / 255.0;
+
+    let mut out = format!("q {r:.4} {g:.4} {b:.4} rg {r:.4} {g:.4} {b:.4} RG\n");
+    let mut underlines: Vec<(f32, f32, f32)> = Vec::new();
+    out.push_str(&format!("BT /{font_name} {} Tf\n", style.size_pt));
+    for (i, line) in lines.iter().enumerate() {
+        let y = y_top_pt - i as f32 * line_h;
+        let est_w = line.len() as f32 * avg_char_w;
+        let offset = match style.align {
+            TextAlign::Left => 0.0,
+            TextAlign::Center => ((max_width_pt - est_w) / 2.0).max(0.0),
+            TextAlign::Right => (max_width_pt - est_w).max(0.0),
+        };
+        let lx = x_pt + offset;
+        out.push_str(&format!("1 0 0 1 {lx:.2} {y:.2} Tm <"));
+        for byte in line {
+            out.push_str(&format!("{byte:02X}"));
+        }
+        out.push_str("> Tj\n");
+        if style.underline && !line.is_empty() {
+            underlines.push((lx, y - (style.size_pt * 0.14).max(1.0), est_w));
+        }
+    }
+    out.push_str("ET\n");
+    if !underlines.is_empty() {
+        let lw = (style.size_pt * 0.06).max(0.5);
+        out.push_str(&format!("{lw:.2} w\n"));
+        for (lx, uy, w) in underlines {
+            out.push_str(&format!("{lx:.2} {uy:.2} m {:.2} {uy:.2} l S\n", lx + w));
+        }
+    }
+    out.push_str("Q\n");
+    out.into_bytes()
+}
+
+/// Insert a wrapped, styled text box supporting font family, size, bold, italic, underline, color, and alignment.
+pub fn insert_styled_text_box(
+    doc: &mut Document,
+    page_index: usize,
+    x_pt: f32,
+    y_pt: f32,
+    max_width_pt: f32,
+    text: &str,
+    style: TextStyle,
+) -> Result<()> {
+    if ![
+        x_pt,
+        y_pt,
+        max_width_pt,
+        style.size_pt,
+        style.line_height_factor,
+    ]
+    .iter()
+    .all(|v| v.is_finite())
+        || max_width_pt <= 0.0
+        || style.size_pt <= 0.0
+        || style.line_height_factor <= 0.0
+    {
+        return Err(EditorError::InvalidPageSize);
+    }
+    let id = checked_page(doc, page_index)?;
+    let font = ensure_style_font(doc, id, &style)?;
+    let name = String::from_utf8_lossy(&font);
+    let stream = build_styled_text_stream(&name, x_pt, y_pt, max_width_pt, text, &style);
+    append_stream(doc, id, stream)
+}
+
+/// Replace all text blocks (`BT ... ET`) on a page while preserving graphics/images,
+/// and rewrite the complete page text with the requested style.
+pub fn rewrite_page_text_styled(
+    doc: &mut Document,
+    page_index: usize,
+    full_text: &str,
+    style: TextStyle,
+) -> Result<()> {
+    if !style.size_pt.is_finite() || style.size_pt <= 0.0 || style.line_height_factor <= 0.0 {
+        return Err(EditorError::InvalidPageSize);
+    }
+    let page_id = checked_page(doc, page_index)?;
+    let (w, h) = page_dimensions(doc, page_id).unwrap_or((612.0, 792.0));
+    let margin = 54.0f32;
+    let max_width_pt = ((w as f32) - margin * 2.0).max(72.0);
+    let y_top_pt = ((h as f32) - margin - style.size_pt).max(36.0);
+
+    // Preserve non-text graphics/images by stripping existing BT ... ET blocks.
+    let existing_bytes = doc.get_page_content(page_id);
+    let mut kept_ops = Vec::new();
+    if let Ok(content) = Content::decode(&existing_bytes) {
+        let mut in_text = false;
+        for op in content.operations {
+            match op.operator.as_str() {
+                "BT" => in_text = true,
+                "ET" => in_text = false,
+                _ if !in_text => kept_ops.push(op),
+                _ => {}
+            }
+        }
+    }
+    let font = ensure_style_font(doc, page_id, &style)?;
+    let name = String::from_utf8_lossy(&font);
+    let mut combined = Content {
+        operations: kept_ops,
+    }
+    .encode()
+    .unwrap_or_default();
+    combined.push(b'\n');
+    combined.extend_from_slice(&build_styled_text_stream(
+        &name,
+        margin,
+        y_top_pt,
+        max_width_pt,
+        full_text,
+        &style,
+    ));
+
+    let stream_id = doc.add_object(lopdf::Stream::new(lopdf::Dictionary::new(), combined));
+    doc.get_object_mut(page_id)
+        .and_then(Object::as_dict_mut)
+        .map_err(|e| EditorError::Pdf(e.to_string()))?
+        .set("Contents", Object::Reference(stream_id));
+    Ok(())
+}
+
+/// Replace text on a page and apply the requested font, size, bold, italic, underline, and color.
+/// Falls back to full-page styled rewrite when direct WinAnsi operand replacement cannot handle
+/// composite Type0/CID fonts or split kerning runs.
+pub fn replace_page_text_styled(
+    doc: &mut Document,
+    page_index: usize,
+    search: &str,
+    replacement: &str,
+    style: TextStyle,
+) -> Result<TextReplacement> {
+    if search.is_empty() {
+        return Err(EditorError::UnsupportedTextEncoding);
+    }
+    let page_id = checked_page(doc, page_index)?;
+    let can_direct = validate_page_winansi_fonts(doc, page_id).is_ok();
+    if can_direct
+        && let Ok(search_bytes) = encode_winansi(search)
+        && let Ok(replacement_bytes) = encode_winansi(replacement)
+    {
+        let font_name = ensure_style_font(doc, page_id, &style)?;
+        let bytes = doc.get_page_content(page_id);
+        if let Ok(mut content) = Content::decode(&bytes) {
+            let mut occurrences = 0usize;
+            let mut ops = content.operations;
+            let mut i = 0;
+            while i < ops.len() {
+                if matches!(ops[i].operator.as_str(), "Tj" | "TJ" | "'" | "\"") {
+                    let mut hit = 0usize;
+                    for operand in &mut ops[i].operands {
+                        hit += replace_in_text_object(operand, &search_bytes, &replacement_bytes);
+                    }
+                    if hit > 0 {
+                        occurrences += hit;
+                        let r = f64::from(style.rgb[0]) / 255.0;
+                        let g = f64::from(style.rgb[1]) / 255.0;
+                        let b = f64::from(style.rgb[2]) / 255.0;
+                        let tf_op = lopdf::content::Operation::new(
+                            "Tf",
+                            vec![
+                                Object::Name(font_name.clone()),
+                                Object::Real(f64::from(style.size_pt)),
+                            ],
+                        );
+                        let rg_op = lopdf::content::Operation::new(
+                            "rg",
+                            vec![Object::Real(r), Object::Real(g), Object::Real(b)],
+                        );
+                        ops.insert(i, tf_op);
+                        ops.insert(i, rg_op);
+                        i += 2;
+                    }
+                }
+                i += 1;
+            }
+            if occurrences > 0 {
+                content.operations = ops;
+                let encoded = content
+                    .encode()
+                    .map_err(|error| EditorError::Pdf(error.to_string()))?;
+                let stream_id =
+                    doc.add_object(lopdf::Stream::new(lopdf::Dictionary::new(), encoded));
+                doc.get_object_mut(page_id)
+                    .and_then(Object::as_dict_mut)
+                    .map_err(|error| EditorError::Pdf(error.to_string()))?
+                    .set("Contents", Object::Reference(stream_id));
+                return Ok(TextReplacement { occurrences });
+            }
+        }
+    }
+
+    // Non-destructive surgical fallback for Type0/CID fonts or split kerning runs:
+    // replace ONLY the matching text line(s) in place without touching the rest of the page.
+    let lines = extract_clickable_text_lines(doc, page_index)?;
+    let mut occurrences = 0usize;
+    let search_lower = search.to_ascii_lowercase();
+    let use_case_insensitive = !lines.iter().any(|l| l.text.contains(search));
+    for line in lines {
+        let hit_count = if use_case_insensitive {
+            line.text
+                .to_ascii_lowercase()
+                .matches(&search_lower)
+                .count()
+        } else {
+            line.text.matches(search).count()
+        };
+        if hit_count == 0 {
+            continue;
+        }
+        let updated_line = if use_case_insensitive {
+            replace_case_insensitive(&line.text, search, replacement)
+        } else {
+            line.text.replace(search, replacement)
+        };
+        let mut line_style = style.clone();
+        line_style.size_pt = line.font_size_pt.clamp(8.0, 72.0);
+        if !line.op_indices.is_empty() {
+            edit_text_line_in_place(
+                doc,
+                page_index,
+                &line.op_indices,
+                line.origin_pdf,
+                line.width_pt,
+                &updated_line,
+                line_style,
+            )?;
+        } else {
+            apply_inline_region_edit(doc, page_index, line.norm_rect, &updated_line, line_style)?;
+        }
+        occurrences += hit_count;
+    }
+    if occurrences == 0 {
+        return Err(EditorError::TextNotFound(search.to_owned()));
+    }
+    Ok(TextReplacement { occurrences })
+}
+
+fn replace_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
+    let lower_h = haystack.to_ascii_lowercase();
+    let lower_n = needle.to_ascii_lowercase();
+    if lower_n.is_empty() {
+        return haystack.to_owned();
+    }
+    let mut out = String::with_capacity(haystack.len());
+    let mut pos = 0;
+    while let Some(rel) = lower_h[pos..].find(&lower_n) {
+        let start = pos + rel;
+        out.push_str(&haystack[pos..start]);
+        out.push_str(replacement);
+        pos = start + needle.len();
+    }
+    out.push_str(&haystack[pos..]);
+    out
 }
 
 /// Append a WinAnsi Helvetica text box to a page.
@@ -1511,5 +2076,209 @@ mod tests {
         let fonts = inspect_page_fonts(&doc, 0).unwrap();
         assert!(fonts.fonts.iter().any(|f| f.subtype == "Type1"));
         assert!(!fonts.has_composite_font);
+    }
+
+    #[test]
+    fn styled_text_editing_supports_all_fonts_and_round_trips() {
+        for family in [
+            TextFontFamily::Helvetica,
+            TextFontFamily::Times,
+            TextFontFamily::Courier,
+        ] {
+            for bold in [false, true] {
+                for italic in [false, true] {
+                    assert!(!family.pdf_base_font(bold, italic).is_empty());
+                    assert!(!family.pdf_resource_name(bold, italic).is_empty());
+                }
+            }
+        }
+
+        let mut doc =
+            Document::load_mem(&create_test_pdf("Styled", &[("One", "Original text")]).unwrap())
+                .unwrap();
+        let style = TextStyle {
+            family: TextFontFamily::Times,
+            size_pt: 18.0,
+            bold: true,
+            italic: true,
+            underline: true,
+            rgb: [220, 25, 56],
+            align: TextAlign::Center,
+            line_height_factor: 1.4,
+            custom_font_path: None,
+        };
+        rewrite_page_text_styled(
+            &mut doc,
+            0,
+            "Custom heading\nSecond styled line",
+            style.clone(),
+        )
+        .unwrap();
+        let replaced = replace_page_text_styled(&mut doc, 0, "heading", "title", style).unwrap();
+        assert_eq!(replaced.occurrences, 1);
+
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        let reopened = Document::load_mem(&bytes).unwrap();
+        let extracted = extract_editable_page_text(&reopened, 0).unwrap();
+        assert!(extracted.contains("Custom title"), "got: {extracted}");
+        assert!(extracted.contains("Second styled line"), "got: {extracted}");
+    }
+
+    #[test]
+    fn normalize_for_winansi_and_inline_region_edit_avoid_question_marks() {
+        let normalized = normalize_for_winansi("ﬁﬂﬀﬃﬄ\u{00A0}test\u{FFFD}\u{200B}−dash");
+        assert_eq!(normalized, "fiflffffiffl test-dash");
+        let encoded = encode_winansi_lossy("hello\u{FFFD}ﬁworld");
+        assert!(!encoded.contains(&b'?'));
+
+        let mut doc =
+            Document::load_mem(&create_test_pdf("Inline", &[("One", "Old region text")]).unwrap())
+                .unwrap();
+        let style = TextStyle {
+            family: TextFontFamily::Helvetica,
+            size_pt: 14.0,
+            bold: true,
+            italic: false,
+            underline: true,
+            rgb: [37, 99, 235],
+            align: TextAlign::Left,
+            line_height_factor: 1.35,
+            custom_font_path: None,
+        };
+        apply_inline_region_edit(
+            &mut doc,
+            0,
+            [0.1, 0.1, 0.8, 0.25],
+            "Replaced cleanly",
+            style,
+        )
+        .unwrap();
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        let reopened = Document::load_mem(&bytes).unwrap();
+        let extracted = extract_editable_page_text(&reopened, 0).unwrap();
+        assert!(extracted.contains("Replaced cleanly"), "got: {extracted}");
+        assert!(!extracted.contains('?'), "unexpected ?: {extracted}");
+    }
+
+    #[test]
+    fn installed_pc_fonts_embed_and_clickable_lines_extract() {
+        let fonts = list_installed_pc_fonts();
+        assert!(!fonts.is_empty(), "expected installed PC fonts on Windows");
+
+        let mut doc = Document::load_mem(
+            &create_test_pdf("Lines", &[("One", "Organizational Behavior")]).unwrap(),
+        )
+        .unwrap();
+        let lines = extract_clickable_text_lines(&doc, 0).unwrap();
+        assert!(
+            lines.iter().any(|l| l.text.contains("Organizational")),
+            "expected clickable line, got: {lines:?}"
+        );
+
+        let sample_ttf = fonts
+            .iter()
+            .find_map(|f| f.variant_path(false, false))
+            .unwrap();
+        let style = TextStyle {
+            family: TextFontFamily::Helvetica,
+            size_pt: 14.0,
+            bold: false,
+            italic: false,
+            underline: false,
+            rgb: [20, 22, 26],
+            align: TextAlign::Left,
+            line_height_factor: 1.35,
+            custom_font_path: Some(sample_ttf.to_path_buf()),
+        };
+        apply_inline_region_edit(&mut doc, 0, [0.1, 0.1, 0.8, 0.2], "PC Font Text", style).unwrap();
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        let reopened = Document::load_mem(&bytes).unwrap();
+        assert!(
+            extract_editable_page_text(&reopened, 0)
+                .unwrap()
+                .contains("PC Font Text")
+        );
+    }
+
+    #[test]
+    fn cmap_array_range_decodes_word_pdf_without_garbage_and_edits_in_place() {
+        let cmap = br#"
+1 begincodespacerange
+<0000> <FFFF>
+endcodespacerange
+3 beginbfrange
+<0000> <0004> [<0020> <0052> <0065> <0061> <0064>]
+<001B> <001E> <0041>
+endbfrange
+"#;
+        let mut doc = Document::load_mem(
+            &create_test_pdf("InPlace", &[("One", "First line\nSecond line")]).unwrap(),
+        )
+        .unwrap();
+        let lines = extract_clickable_text_lines(&doc, 0).unwrap();
+        assert!(!lines.is_empty());
+        let first = &lines[0];
+        assert!(!first.op_indices.is_empty());
+        let style = TextStyle {
+            family: TextFontFamily::Helvetica,
+            size_pt: 14.0,
+            bold: true,
+            italic: false,
+            underline: false,
+            rgb: [220, 25, 56],
+            align: TextAlign::Left,
+            line_height_factor: 1.35,
+            custom_font_path: None,
+        };
+        edit_text_line_in_place(
+            &mut doc,
+            0,
+            &first.op_indices,
+            first.origin_pdf,
+            first.width_pt,
+            "Edited cleanly",
+            style,
+        )
+        .unwrap();
+        let text = extract_editable_page_text(&doc, 0).unwrap();
+        assert!(text.contains("Edited cleanly"), "got: {text}");
+        // Verify Word-style CMap array decoding directly using a stream attached to a dummy doc.
+        let mut cmap_doc = Document::with_version("1.5");
+        let cmap_id =
+            cmap_doc.add_object(lopdf::Stream::new(lopdf::Dictionary::new(), cmap.to_vec()));
+        let font_id = cmap_doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type0",
+            "BaseFont" => "TestCID",
+            "ToUnicode" => cmap_id,
+        });
+        let content_id = cmap_doc.add_object(lopdf::Stream::new(
+            lopdf::Dictionary::new(),
+            b"BT /F1 12 Tf 72 700 Td <00010002000300040000001B001C> Tj ET".to_vec(),
+        ));
+        let pages_id = cmap_doc.new_object_id();
+        let page_id = cmap_doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => dictionary! { "Font" => dictionary! { "F1" => font_id } },
+            "Contents" => content_id,
+        });
+        cmap_doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let cat_id = cmap_doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        cmap_doc.trailer.set("Root", cat_id);
+        let decoded_lines = extract_clickable_text_lines(&cmap_doc, 0).unwrap();
+        assert_eq!(decoded_lines.len(), 1);
+        assert_eq!(decoded_lines[0].text, "Read AB");
     }
 }

@@ -14,7 +14,7 @@ use iced::border::Radius;
 use iced::font::Weight;
 use iced::widget::{
     Column, Row, Space, Stack, button, container, image, responsive, scrollable, svg, text,
-    text_input, tooltip,
+    text_editor, text_input, tooltip,
 };
 use iced::{Background, Border, Color, Element, Length, Padding, Shadow};
 use rustbat_annotations::{Annotation, AnnotationKind, AnnotationStore};
@@ -130,6 +130,7 @@ pub struct OpenTab {
     pub pdf_bytes: Option<Arc<Vec<u8>>>,
     pub search_index: Option<DocumentSearchIndex>,
     pub rendered_page: Option<image::Handle>,
+    pub rendered_aspect: f32,
     pub page_thumbnails: HashMap<usize, image::Handle>,
     pub page_marks: HashMap<usize, Vec<canvas_overlay::Mark>>,
     pub canvas_undo: HashMap<usize, Vec<Vec<canvas_overlay::Mark>>>,
@@ -153,6 +154,7 @@ pub struct CommentEntry {
 #[derive(Debug, Clone)]
 pub enum Message {
     WindowResized(f32, f32),
+    ResizeInspector(f32),
     CanvasAction(canvas_overlay::CanvasAction),
     Navigate(Screen),
     ToggleTheme,
@@ -205,6 +207,26 @@ pub enum Message {
     UndoEdit,
     RedoEdit,
     InsertTextBox,
+    EditTextAction(text_editor::Action),
+    EditFindChanged(String),
+    EditReplaceChanged(String),
+    EditSetFontFamily(usize),
+    EditFontSizeDec,
+    EditFontSizeInc,
+    EditToggleBold,
+    EditToggleItalic,
+    EditToggleUnderline,
+    EditSetAlign(usize),
+    EditSetColor(usize),
+    EditFontFilterChanged(String),
+    EditSelectPcFont(Option<String>),
+    EditInlineTextChanged(String),
+    SelectedLineEditorAction(text_editor::Action),
+    LoadPageTextToEditor,
+    ApplyPageTextEdit,
+    ReplacePageTextEdit,
+    CommitInlineEdit,
+    CancelInlineEdit,
     AddWatermark,
     AddPageNumbers,
     MergePdfs,
@@ -253,6 +275,7 @@ pub enum Message {
 pub struct RustBatUi {
     pub viewport_width: f32,
     pub viewport_height: f32,
+    pub inspector_width: f32,
     pub theme: ThemeMode,
     pub screen: Screen,
     pub grid_view: bool,
@@ -301,6 +324,23 @@ pub struct RustBatUi {
     pub security_summary: Option<SecuritySummary>,
     pub user_password: String,
     pub owner_password: String,
+    pub edit_text_content: text_editor::Content,
+    pub selected_line_content: text_editor::Content,
+    pub selected_line_focused: bool,
+    pub edit_find: String,
+    pub edit_replace: String,
+    pub edit_font_family: usize,
+    pub edit_font_size: u16,
+    pub edit_bold: bool,
+    pub edit_italic: bool,
+    pub edit_underline: bool,
+    pub edit_align: usize,
+    pub edit_color_idx: usize,
+    pub page_text_lines: Vec<canvas_overlay::ClickableTextLine>,
+    pub installed_fonts: Vec<String>,
+    pub font_filter: String,
+    pub selected_pc_font: Option<String>,
+    pub inline_edit: Option<canvas_overlay::InlineEditState>,
     pub panel_transition: motion::Transition,
     pub dialog_transition: motion::Transition,
     pub theme_transition: motion::Transition,
@@ -316,12 +356,79 @@ impl Default for RustBatUi {
 }
 
 impl RustBatUi {
+    /// RGB swatch lookup matching the Edit inspector color picker.
+    #[must_use]
+    pub fn edit_color_rgb(idx: usize) -> [u8; 3] {
+        const COLORS: [[u8; 3]; 6] = [
+            [20, 22, 26],
+            [100, 104, 116],
+            [220, 25, 56],
+            [37, 99, 235],
+            [22, 163, 74],
+            [124, 58, 237],
+        ];
+        COLORS[idx.min(5)]
+    }
+
+    fn closest_color_swatch(rgb: [u8; 3]) -> usize {
+        (0..6)
+            .min_by_key(|&i| {
+                let s = Self::edit_color_rgb(i);
+                let dr = i32::from(rgb[0]) - i32::from(s[0]);
+                let dg = i32::from(rgb[1]) - i32::from(s[1]);
+                let db = i32::from(rgb[2]) - i32::from(s[2]);
+                dr * dr + dg * dg + db * db
+            })
+            .unwrap_or(0)
+    }
+
+    fn match_installed_font(installed: &[String], target: &str) -> (usize, Option<String>) {
+        let lower = target.trim().to_ascii_lowercase();
+        let class_idx = if lower.contains("times")
+            || lower.contains("georgia")
+            || lower.contains("cambria")
+            || lower.contains("garamond")
+            || lower.contains("serif")
+        {
+            1 // Serif
+        } else if lower.contains("courier") || lower.contains("consolas") || lower.contains("mono")
+        {
+            2 // Mono
+        } else {
+            0 // Sans
+        };
+        if !lower.is_empty() {
+            if let Some(exact) = installed.iter().find(|f| f.to_ascii_lowercase() == lower) {
+                return (class_idx, Some(exact.clone()));
+            }
+            if let Some(partial) = installed.iter().find(|f| {
+                let fl = f.to_ascii_lowercase();
+                fl.contains(&lower) || lower.contains(&fl)
+            }) {
+                return (class_idx, Some(partial.clone()));
+            }
+        }
+        // Fallback to closest installed font matching the family class.
+        let fallbacks: &[&str] = match class_idx {
+            1 => &["Times New Roman", "Georgia", "Cambria"],
+            2 => &["Courier New", "Consolas"],
+            _ => &["Arial", "Segoe UI", "Calibri"],
+        };
+        for fb in fallbacks {
+            if let Some(found) = installed.iter().find(|f| f.eq_ignore_ascii_case(fb)) {
+                return (class_idx, Some(found.clone()));
+            }
+        }
+        (class_idx, None)
+    }
+
     /// Clean production state — zero sample documents.
     #[must_use]
     pub fn new_production() -> Self {
         Self {
             viewport_width: 1280.0,
             viewport_height: 800.0,
+            inspector_width: 300.0,
             theme: ThemeMode::Light,
             screen: Screen::Home,
             grid_view: false,
@@ -370,6 +477,23 @@ impl RustBatUi {
             security_summary: None,
             user_password: String::new(),
             owner_password: String::new(),
+            edit_text_content: text_editor::Content::new(),
+            selected_line_content: text_editor::Content::new(),
+            selected_line_focused: false,
+            edit_find: String::new(),
+            edit_replace: String::new(),
+            edit_font_family: 0,
+            edit_font_size: 12,
+            edit_bold: false,
+            edit_italic: false,
+            edit_underline: false,
+            edit_align: 0,
+            edit_color_idx: 0,
+            page_text_lines: Vec::new(),
+            installed_fonts: Vec::new(),
+            font_filter: String::new(),
+            selected_pc_font: None,
+            inline_edit: None,
             panel_transition: motion::Transition::idle(1.0),
             dialog_transition: motion::Transition::idle(0.0),
             theme_transition: motion::Transition::idle(0.0),
@@ -384,7 +508,7 @@ impl RustBatUi {
     pub fn new_with_parity_fixture() -> Self {
         let names = [
             (
-                "Forma — Brand Guidelines",
+                "Forma â€” Brand Guidelines",
                 "Design",
                 "Just now",
                 "4.8 MB",
@@ -467,7 +591,7 @@ impl RustBatUi {
 
         let tabs = vec![
             OpenTab {
-                title: "Forma — Brand Guidelines.pdf".into(),
+                title: "Forma â€” Brand Guidelines.pdf".into(),
                 section: "Cover".into(),
                 page_index: 0,
                 page_count: 8,
@@ -477,6 +601,7 @@ impl RustBatUi {
                 pdf_bytes: None,
                 search_index: None,
                 rendered_page: None,
+                rendered_aspect: 1.25,
                 page_thumbnails: HashMap::new(),
                 page_marks: HashMap::new(),
                 canvas_undo: HashMap::new(),
@@ -497,6 +622,7 @@ impl RustBatUi {
                 pdf_bytes: None,
                 search_index: None,
                 rendered_page: None,
+                rendered_aspect: 1.25,
                 page_thumbnails: HashMap::new(),
                 page_marks: HashMap::new(),
                 canvas_undo: HashMap::new(),
@@ -520,6 +646,7 @@ impl RustBatUi {
         Self {
             viewport_width: 1280.0,
             viewport_height: 800.0,
+            inspector_width: 300.0,
             theme: ThemeMode::Light,
             screen: Screen::Home,
             grid_view: false,
@@ -568,6 +695,23 @@ impl RustBatUi {
             security_summary: None,
             user_password: String::new(),
             owner_password: String::new(),
+            edit_text_content: text_editor::Content::new(),
+            selected_line_content: text_editor::Content::new(),
+            selected_line_focused: false,
+            edit_find: String::new(),
+            edit_replace: String::new(),
+            edit_font_family: 0,
+            edit_font_size: 12,
+            edit_bold: false,
+            edit_italic: false,
+            edit_underline: false,
+            edit_align: 0,
+            edit_color_idx: 0,
+            page_text_lines: Vec::new(),
+            installed_fonts: Vec::new(),
+            font_filter: String::new(),
+            selected_pc_font: None,
+            inline_edit: None,
             panel_transition: motion::Transition::idle(1.0),
             dialog_transition: motion::Transition::idle(0.0),
             theme_transition: motion::Transition::idle(0.0),
@@ -671,11 +815,17 @@ impl RustBatUi {
             .to_string();
         let cancel = AtomicBool::new(false);
         let rendered = PdfRenderer::render_page(Arc::clone(&raw), 0, 1.5, &cancel);
-        let handle = match rendered {
-            Ok(page) => Some(image::Handle::from_rgba(page.width, page.height, page.rgba)),
+        let (handle, rendered_aspect) = match rendered {
+            Ok(page) => {
+                let aspect = page.height as f32 / page.width.max(1) as f32;
+                (
+                    Some(image::Handle::from_rgba(page.width, page.height, page.rgba)),
+                    aspect,
+                )
+            }
             Err(error) => {
                 self.status_message = Some(format!("Could not render initial page: {error}"));
-                None
+                (None, 1.294)
             }
         };
 
@@ -697,6 +847,7 @@ impl RustBatUi {
             pdf_bytes: Some(raw),
             search_index: None,
             rendered_page: handle,
+            rendered_aspect,
             page_thumbnails,
             page_marks: HashMap::new(),
             canvas_undo: HashMap::new(),
@@ -755,6 +906,7 @@ impl RustBatUi {
                 if let Ok(page) =
                     PdfRenderer::render_page(Arc::clone(bytes), tab.page_index, scale, &cancel)
                 {
+                    tab.rendered_aspect = page.height as f32 / page.width.max(1) as f32;
                     tab.rendered_page =
                         Some(image::Handle::from_rgba(page.width, page.height, page.rgba));
                 }
@@ -793,16 +945,16 @@ impl RustBatUi {
                 } else {
                     vec![
                         format!(
-                            "Cover — {} A practical guide to using the Forma identity.",
+                            "Cover â€” {} A practical guide to using the Forma identity.",
                             tab.title
                         ),
-                        "Overview — The system starts with a single, expressive shape.".into(),
-                        "The identity — Keep the wordmark clear of busy imagery.".into(),
-                        "Clear space — Give the symbol space to breathe.".into(),
-                        "Color system — Primary crimson #dc1938 / #df1838.".into(),
-                        "Typography — Segoe UI 14px base scale.".into(),
-                        "Applications — Print and digital layouts.".into(),
-                        "Delivery — RustBat sample document.".into(),
+                        "Overview â€” The system starts with a single, expressive shape.".into(),
+                        "The identity â€” Keep the wordmark clear of busy imagery.".into(),
+                        "Clear space â€” Give the symbol space to breathe.".into(),
+                        "Color system â€” Primary crimson #dc1938 / #df1838.".into(),
+                        "Typography â€” Segoe UI 14px base scale.".into(),
+                        "Applications â€” Print and digital layouts.".into(),
+                        "Delivery â€” RustBat sample document.".into(),
                     ]
                 };
                 tab.search_index = Some(DocumentSearchIndex::from_pages(pages));
@@ -876,6 +1028,10 @@ impl RustBatUi {
             Message::WindowResized(width, height) => {
                 self.viewport_width = width.max(320.0);
                 self.viewport_height = height.max(240.0);
+            }
+            Message::ResizeInspector(dx) => {
+                let max_w = (self.viewport_width * 0.48).clamp(260.0, 560.0);
+                self.inspector_width = (self.inspector_width - dx).clamp(240.0, max_w);
             }
             Message::Navigate(s) => self.screen = s,
             Message::ToggleTheme => {
@@ -1087,6 +1243,85 @@ impl RustBatUi {
                     tab.rotation_deg = (tab.rotation_deg + 90) % 360;
                 }
             }
+            Message::EditTextAction(action) => {
+                self.edit_text_content.perform(action);
+            }
+            Message::EditFindChanged(s) => {
+                self.edit_find = s;
+            }
+            Message::EditReplaceChanged(s) => {
+                self.edit_replace = s;
+            }
+            Message::EditSetFontFamily(family) => {
+                self.edit_font_family = family.min(2);
+                self.selected_pc_font = None;
+                if let Some(inline) = &mut self.inline_edit {
+                    inline.font_family_name = None;
+                }
+            }
+            Message::EditFontFilterChanged(s) => {
+                self.font_filter = s;
+            }
+            Message::EditSelectPcFont(font) => {
+                self.selected_pc_font = font.clone();
+                if let Some(inline) = &mut self.inline_edit {
+                    inline.font_family_name = font;
+                }
+            }
+            Message::EditInlineTextChanged(s) => {
+                self.selected_line_focused = true;
+                self.selected_line_content = text_editor::Content::with_text(&s);
+                if let Some(inline) = &mut self.inline_edit {
+                    inline.text = s;
+                }
+            }
+            Message::SelectedLineEditorAction(action) => {
+                self.selected_line_focused = true;
+                self.selected_line_content.perform(action);
+                if let Some(inline) = &mut self.inline_edit {
+                    let t = self.selected_line_content.text();
+                    inline.text = t.trim_end_matches('\n').to_string();
+                }
+            }
+            Message::EditFontSizeDec => {
+                self.edit_font_size = self.edit_font_size.saturating_sub(1).max(8);
+                if let Some(inline) = &mut self.inline_edit {
+                    inline.font_size = f32::from(self.edit_font_size);
+                }
+            }
+            Message::EditFontSizeInc => {
+                self.edit_font_size = self.edit_font_size.saturating_add(1).min(72);
+                if let Some(inline) = &mut self.inline_edit {
+                    inline.font_size = f32::from(self.edit_font_size);
+                }
+            }
+            Message::EditToggleBold => {
+                self.edit_bold = !self.edit_bold;
+                if let Some(inline) = &mut self.inline_edit {
+                    inline.bold = self.edit_bold;
+                }
+            }
+            Message::EditToggleItalic => {
+                self.edit_italic = !self.edit_italic;
+                if let Some(inline) = &mut self.inline_edit {
+                    inline.italic = self.edit_italic;
+                }
+            }
+            Message::EditToggleUnderline => {
+                self.edit_underline = !self.edit_underline;
+                if let Some(inline) = &mut self.inline_edit {
+                    inline.underline = self.edit_underline;
+                }
+            }
+            Message::EditSetAlign(align) => {
+                self.edit_align = align.min(2);
+            }
+            Message::EditSetColor(idx) => {
+                self.edit_color_idx = idx.min(5);
+                if let Some(inline) = &mut self.inline_edit {
+                    inline.rgb = Self::edit_color_rgb(self.edit_color_idx);
+                }
+            }
             Message::CyclePrinter => {
                 if !self.available_printers.is_empty() {
                     self.selected_printer_idx =
@@ -1159,21 +1394,11 @@ impl RustBatUi {
                         tab.selected_mark = None;
                     }
                 }
-                self.status_message = Some(
-                    match i {
-                        1 => "Pen tool active — drag on page to draw",
-                        2 => "Highlighter active — drag on page to highlight",
-                        3 => "Rectangle tool active — drag on page to draw a rectangle",
-                        4 => "Ellipse tool active — drag on page to draw an ellipse",
-                        5 => "Line tool active — drag on page to draw a line",
-                        6 => "Arrow tool active — drag on page to draw an arrow",
-                        7 => "Text tool active — click on page to add text",
-                        8 => "Note tool active — click on page to add a note",
-                        9 => "Eraser active — click or drag over an annotation to erase",
-                        _ => "Select tool active — click an annotation to select",
-                    }
-                    .into(),
-                );
+                if i != 0 && self.workspace_mode == WorkspaceMode::Read {
+                    self.status_message = Some(
+                        "Read-only mode — switch to Annotate or Edit to use drawing tools".into(),
+                    );
+                }
             }
             Message::CanvasAction(action) => {
                 if let Some(tab) = self.tabs.get_mut(self.active_tab) {
@@ -1343,6 +1568,156 @@ impl RustBatUi {
                                 tab.dirty = true;
                             }
                         }
+                        canvas_overlay::CanvasAction::SelectTextLine(line_idx) => {
+                            self.selected_line_focused = false;
+                            if let Some(line) = self.page_text_lines.get(line_idx).cloned() {
+                                self.edit_font_size =
+                                    line.font_size_pt.round().clamp(8.0, 72.0) as u16;
+                                self.edit_bold = line.bold;
+                                self.edit_italic = line.italic;
+                                self.edit_color_idx = Self::closest_color_swatch(line.rgb);
+                                let (fallback_idx, matched_pc) = Self::match_installed_font(
+                                    &self.installed_fonts,
+                                    &line.font_family,
+                                );
+                                self.edit_font_family = fallback_idx;
+                                self.selected_pc_font = matched_pc.clone();
+                                self.selected_line_content =
+                                    text_editor::Content::with_text(&line.text);
+                                self.inline_edit = Some(canvas_overlay::InlineEditState {
+                                    norm_rect: line.norm_rect,
+                                    text: line.text.clone(),
+                                    font_size: line.font_size_pt.clamp(8.0, 72.0),
+                                    rgb: line.rgb,
+                                    bold: line.bold,
+                                    italic: line.italic,
+                                    underline: self.edit_underline,
+                                    font_family_name: matched_pc,
+                                    op_indices: line.op_indices,
+                                    origin_pdf: line.origin_pdf,
+                                    width_pt: line.width_pt,
+                                });
+                            }
+                        }
+                        canvas_overlay::CanvasAction::SelectTextLines(indices) => {
+                            self.selected_line_focused = false;
+                            let selected: Vec<canvas_overlay::ClickableTextLine> = indices
+                                .into_iter()
+                                .filter_map(|i| self.page_text_lines.get(i).cloned())
+                                .collect();
+                            if let Some(first) = selected.first() {
+                                let mut joined = String::new();
+                                for (i, line) in selected.iter().enumerate() {
+                                    if i > 0 {
+                                        let prev = &selected[i - 1];
+                                        let vgap = (prev.origin_pdf[1] - line.origin_pdf[1]).abs();
+                                        if vgap > prev.font_size_pt.max(line.font_size_pt) * 1.9 {
+                                            joined.push('\n');
+                                        } else {
+                                            joined.push(' ');
+                                        }
+                                    }
+                                    joined.push_str(&line.text);
+                                }
+                                let min_x1 = selected
+                                    .iter()
+                                    .map(|l| l.norm_rect[0])
+                                    .fold(f32::INFINITY, f32::min);
+                                let min_y1 = selected
+                                    .iter()
+                                    .map(|l| l.norm_rect[1])
+                                    .fold(f32::INFINITY, f32::min);
+                                let max_x2 = selected
+                                    .iter()
+                                    .map(|l| l.norm_rect[2])
+                                    .fold(f32::NEG_INFINITY, f32::max);
+                                let max_y2 = selected
+                                    .iter()
+                                    .map(|l| l.norm_rect[3])
+                                    .fold(f32::NEG_INFINITY, f32::max);
+                                let min_x_pdf = selected
+                                    .iter()
+                                    .map(|l| l.origin_pdf[0])
+                                    .fold(f32::INFINITY, f32::min);
+                                let max_w_pt =
+                                    selected.iter().map(|l| l.width_pt).fold(72.0f32, f32::max);
+                                let mut all_ops = Vec::new();
+                                for l in &selected {
+                                    all_ops.extend_from_slice(&l.op_indices);
+                                }
+                                self.edit_font_size =
+                                    first.font_size_pt.round().clamp(8.0, 72.0) as u16;
+                                self.edit_bold = first.bold;
+                                self.edit_italic = first.italic;
+                                self.edit_color_idx = Self::closest_color_swatch(first.rgb);
+                                let (fallback_idx, matched_pc) = Self::match_installed_font(
+                                    &self.installed_fonts,
+                                    &first.font_family,
+                                );
+                                self.edit_font_family = fallback_idx;
+                                self.selected_pc_font = matched_pc.clone();
+                                self.selected_line_content =
+                                    text_editor::Content::with_text(&joined);
+                                self.inline_edit = Some(canvas_overlay::InlineEditState {
+                                    norm_rect: [min_x1, min_y1, max_x2, max_y2],
+                                    text: joined,
+                                    font_size: first.font_size_pt.clamp(8.0, 72.0),
+                                    rgb: first.rgb,
+                                    bold: first.bold,
+                                    italic: first.italic,
+                                    underline: self.edit_underline,
+                                    font_family_name: matched_pc,
+                                    op_indices: all_ops,
+                                    origin_pdf: [min_x_pdf, first.origin_pdf[1]],
+                                    width_pt: max_w_pt,
+                                });
+                            }
+                        }
+                        canvas_overlay::CanvasAction::StartInlineSelect(norm_rect) => {
+                            self.selected_line_focused = false;
+                            self.selected_line_content = text_editor::Content::new();
+                            self.inline_edit = Some(canvas_overlay::InlineEditState {
+                                norm_rect,
+                                text: String::new(),
+                                font_size: f32::from(self.edit_font_size.clamp(8, 72)),
+                                rgb: Self::edit_color_rgb(self.edit_color_idx),
+                                bold: self.edit_bold,
+                                italic: self.edit_italic,
+                                underline: self.edit_underline,
+                                font_family_name: self.selected_pc_font.clone(),
+                                op_indices: Vec::new(),
+                                origin_pdf: [0.0, 0.0],
+                                width_pt: 0.0,
+                            });
+                        }
+                        canvas_overlay::CanvasAction::InlineTextEdit(edit) => {
+                            if let Some(inline) = &mut self.inline_edit {
+                                match edit {
+                                    canvas_overlay::CanvasTextEdit::Char(ch) => {
+                                        inline.text.push(ch);
+                                    }
+                                    canvas_overlay::CanvasTextEdit::Backspace => {
+                                        inline.text.pop();
+                                    }
+                                    canvas_overlay::CanvasTextEdit::Newline => {
+                                        inline.text.push('\n');
+                                    }
+                                    canvas_overlay::CanvasTextEdit::Finish => {}
+                                }
+                                self.selected_line_content =
+                                    text_editor::Content::with_text(&inline.text);
+                            }
+                        }
+                        canvas_overlay::CanvasAction::FocusInlineCanvas => {
+                            self.selected_line_focused = false;
+                        }
+                        canvas_overlay::CanvasAction::CommitInlineEdit => {
+                            self.selected_line_focused = false;
+                        }
+                        canvas_overlay::CanvasAction::CancelInlineEdit => {
+                            self.selected_line_focused = false;
+                            self.inline_edit = None;
+                        }
                         canvas_overlay::CanvasAction::ClearEditing => {
                             tab.editing_mark = None;
                         }
@@ -1472,6 +1847,11 @@ impl RustBatUi {
             | Message::UndoEdit
             | Message::RedoEdit
             | Message::InsertTextBox
+            | Message::LoadPageTextToEditor
+            | Message::ApplyPageTextEdit
+            | Message::ReplacePageTextEdit
+            | Message::CommitInlineEdit
+            | Message::CancelInlineEdit
             | Message::AddWatermark
             | Message::AddPageNumbers
             | Message::MergePdfs
@@ -3383,6 +3763,8 @@ impl RustBatUi {
         viewport_width: f32,
         viewport_height: f32,
     ) -> Element<'_, Message> {
+        let max_insp = (viewport_width * 0.48).clamp(260.0, 560.0);
+        let eff_insp_w = self.inspector_width.clamp(240.0, max_insp);
         let panels = if viewport_width < 920.0 {
             60.0
         } else {
@@ -3391,7 +3773,7 @@ impl RustBatUi {
                     self.workspace_mode,
                     WorkspaceMode::Edit | WorkspaceMode::Annotate | WorkspaceMode::FillAndSign
                 ) {
-                    280.0
+                    eff_insp_w + 6.0
                 } else {
                     0.0
                 }
@@ -3405,8 +3787,11 @@ impl RustBatUi {
         let paper_content: Element<'_, Message> = if let Some(tab) = self.tabs.get(self.active_tab)
         {
             if let Some(handle) = &tab.rendered_page {
+                let page_height = page_width * tab.rendered_aspect.clamp(0.4, 2.5);
                 let page: Element<'_, Message> = image(handle.clone())
                     .width(Length::Fixed(page_width))
+                    .height(Length::Fixed(page_height))
+                    .content_fit(iced::ContentFit::Fill)
                     .into();
                 if !self.fixture_mode
                     && matches!(
@@ -3448,10 +3833,14 @@ impl RustBatUi {
                                 marks,
                                 selected,
                                 editing,
+                                edit_mode: self.workspace_mode == WorkspaceMode::Edit,
+                                text_lines: &self.page_text_lines,
+                                inline_edit: self.inline_edit.as_ref(),
+                                inline_keyboard_active: !self.selected_line_focused,
                                 on_action: Message::CanvasAction,
                             })
                             .width(Length::Fixed(page_width))
-                            .height(Length::Fixed(page_width * 1.25)),
+                            .height(Length::Fixed(page_height)),
                         )
                         .into()
                 } else {
@@ -3773,7 +4162,7 @@ impl RustBatUi {
                         Column::new()
                             .spacing(10)
                             .push(
-                                text_input("Add a comment…", &self.comment_draft)
+                                text_input("Add a commentâ€¦", &self.comment_draft)
                                     .on_input(Message::CommentDraftChanged)
                                     .on_submit(Message::PostComment)
                                     .padding(6),
@@ -3831,11 +4220,444 @@ impl RustBatUi {
 
     fn view_inspector(&self, p: Palette) -> Element<'_, Message> {
         let title = match self.workspace_mode {
-            WorkspaceMode::Edit => "Edit",
+            WorkspaceMode::Edit => "Edit text",
             WorkspaceMode::Annotate => "Annotate",
             WorkspaceMode::FillAndSign => "Fill & Sign",
             _ => "Inspector",
         };
+        if self.workspace_mode == WorkspaceMode::Edit {
+            let color_swatches: [[u8; 3]; 6] = [
+                [20, 22, 26],
+                [100, 104, 116],
+                [220, 25, 56],
+                [37, 99, 235],
+                [22, 163, 74],
+                [124, 58, 237],
+            ];
+            let font_row = Row::new()
+                .spacing(6)
+                .push(
+                    button(centered_child(text("Sans").size(12)))
+                        .width(Length::Fill)
+                        .height(Length::Fixed(30.0))
+                        .style(move |_, _| toggle_btn_style(p, self.edit_font_family == 0))
+                        .on_press(Message::EditSetFontFamily(0)),
+                )
+                .push(
+                    button(centered_child(text("Serif").size(12)))
+                        .width(Length::Fill)
+                        .height(Length::Fixed(30.0))
+                        .style(move |_, _| toggle_btn_style(p, self.edit_font_family == 1))
+                        .on_press(Message::EditSetFontFamily(1)),
+                )
+                .push(
+                    button(centered_child(text("Mono").size(12)))
+                        .width(Length::Fill)
+                        .height(Length::Fixed(30.0))
+                        .style(move |_, _| toggle_btn_style(p, self.edit_font_family == 2))
+                        .on_press(Message::EditSetFontFamily(2)),
+                );
+
+            let size_style_row = Row::new()
+                .spacing(6)
+                .align_y(Vertical::Center)
+                .push(
+                    button(centered_child(text("−").size(14)))
+                        .width(Length::Fixed(30.0))
+                        .height(Length::Fixed(30.0))
+                        .style(move |_, status| outline_btn_style(p, status))
+                        .on_press(Message::EditFontSizeDec),
+                )
+                .push(
+                    container(
+                        text(format!("{} pt", self.edit_font_size))
+                            .size(12)
+                            .color(c(p.ink)),
+                    )
+                    .width(Length::Fixed(48.0))
+                    .align_x(Horizontal::Center),
+                )
+                .push(
+                    button(centered_child(text("+").size(14)))
+                        .width(Length::Fixed(30.0))
+                        .height(Length::Fixed(30.0))
+                        .style(move |_, status| outline_btn_style(p, status))
+                        .on_press(Message::EditFontSizeInc),
+                )
+                .push(Space::new().width(Length::Fill))
+                .push(
+                    button(centered_child(
+                        text("B").size(12).font(ui_font(Weight::Bold)),
+                    ))
+                    .width(Length::Fixed(30.0))
+                    .height(Length::Fixed(30.0))
+                    .style(move |_, _| toggle_btn_style(p, self.edit_bold))
+                    .on_press(Message::EditToggleBold),
+                )
+                .push(
+                    button(centered_child(text("I").size(12)))
+                        .width(Length::Fixed(30.0))
+                        .height(Length::Fixed(30.0))
+                        .style(move |_, _| toggle_btn_style(p, self.edit_italic))
+                        .on_press(Message::EditToggleItalic),
+                )
+                .push(
+                    button(centered_child(text("U").size(12)))
+                        .width(Length::Fixed(30.0))
+                        .height(Length::Fixed(30.0))
+                        .style(move |_, _| toggle_btn_style(p, self.edit_underline))
+                        .on_press(Message::EditToggleUnderline),
+                );
+
+            let align_row = Row::new()
+                .spacing(6)
+                .push(
+                    button(centered_child(text("Left").size(11.5)))
+                        .width(Length::Fill)
+                        .height(Length::Fixed(28.0))
+                        .style(move |_, _| toggle_btn_style(p, self.edit_align == 0))
+                        .on_press(Message::EditSetAlign(0)),
+                )
+                .push(
+                    button(centered_child(text("Center").size(11.5)))
+                        .width(Length::Fill)
+                        .height(Length::Fixed(28.0))
+                        .style(move |_, _| toggle_btn_style(p, self.edit_align == 1))
+                        .on_press(Message::EditSetAlign(1)),
+                )
+                .push(
+                    button(centered_child(text("Right").size(11.5)))
+                        .width(Length::Fill)
+                        .height(Length::Fixed(28.0))
+                        .style(move |_, _| toggle_btn_style(p, self.edit_align == 2))
+                        .on_press(Message::EditSetAlign(2)),
+                );
+
+            let mut swatch_row = Row::new().spacing(8).align_y(Vertical::Center);
+            for (idx, rgb) in color_swatches.into_iter().enumerate() {
+                let selected = self.edit_color_idx == idx;
+                swatch_row = swatch_row.push(
+                    button(Space::new().width(22).height(22))
+                        .padding(0)
+                        .width(Length::Fixed(26.0))
+                        .height(Length::Fixed(26.0))
+                        .style(move |_, _| button::Style {
+                            background: Some(Background::Color(Color::from_rgb8(
+                                rgb[0], rgb[1], rgb[2],
+                            ))),
+                            border: Border {
+                                color: if selected { c(p.accent) } else { c(p.line) },
+                                width: if selected { 2.5 } else { 1.0 },
+                                radius: Radius::from(13.0),
+                            },
+                            ..button::Style::default()
+                        })
+                        .on_press(Message::EditSetColor(idx)),
+                );
+            }
+
+            let inline_controls: Element<'_, Message> = if self.inline_edit.is_some() {
+                Row::new()
+                    .spacing(6)
+                    .push(
+                        button(centered_child(
+                            text("Apply on-page edit")
+                                .size(12.5)
+                                .font(ui_font(Weight::Semibold))
+                                .color(Color::WHITE),
+                        ))
+                        .width(Length::Fill)
+                        .height(Length::Fixed(32.0))
+                        .style(move |_, status| primary_btn_style(p, status))
+                        .on_press(Message::CommitInlineEdit),
+                    )
+                    .push(
+                        button(centered_child(text("Cancel").size(12).color(c(p.ink))))
+                            .width(Length::Fixed(72.0))
+                            .height(Length::Fixed(32.0))
+                            .style(move |_, status| outline_btn_style(p, status))
+                            .on_press(Message::CancelInlineEdit),
+                    )
+                    .into()
+            } else {
+                Space::new().height(0).into()
+            };
+
+            let filter_lower = self.font_filter.trim().to_ascii_lowercase();
+            let mut pc_font_list = Column::new().spacing(2);
+            pc_font_list = pc_font_list.push(
+                button(
+                    text("PDF Default (Sans / Serif / Mono)")
+                        .size(11.5)
+                        .color(c(if self.selected_pc_font.is_none() {
+                            p.accent
+                        } else {
+                            p.ink
+                        })),
+                )
+                .width(Length::Fill)
+                .padding([4, 6])
+                .style(move |_, _| toggle_btn_style(p, self.selected_pc_font.is_none()))
+                .on_press(Message::EditSelectPcFont(None)),
+            );
+            for family in self
+                .installed_fonts
+                .iter()
+                .filter(|f| {
+                    filter_lower.is_empty() || f.to_ascii_lowercase().contains(&filter_lower)
+                })
+                .take(80)
+            {
+                let active = self.selected_pc_font.as_deref() == Some(family.as_str());
+                pc_font_list = pc_font_list.push(
+                    button(text(family.as_str()).size(11.5).color(c(if active {
+                        p.accent
+                    } else {
+                        p.ink
+                    })))
+                    .width(Length::Fill)
+                    .padding([4, 6])
+                    .style(move |_, _| toggle_btn_style(p, active))
+                    .on_press(Message::EditSelectPcFont(Some(family.clone()))),
+                );
+            }
+
+            let editor_col = Column::new()
+                .spacing(6)
+                .push(
+                    text("Click any outlined line on the page to edit it in place.")
+                        .size(11.0)
+                        .color(c(p.secondary)),
+                )
+                .push(inline_controls)
+                .push(text("Font family").size(11.5).color(c(p.secondary)))
+                .push(font_row)
+                .push(
+                    text(match self.selected_pc_font.as_deref() {
+                        Some(name) => format!("PC font: {name}"),
+                        None => format!("Installed PC fonts ({})", self.installed_fonts.len()),
+                    })
+                    .size(11.5)
+                    .color(c(p.secondary)),
+                )
+                .push(
+                    text_input("Search installed PC fonts…", &self.font_filter)
+                        .on_input(Message::EditFontFilterChanged)
+                        .padding([5, 8])
+                        .size(11.5),
+                )
+                .push(
+                    container(scrollable(pc_font_list).height(Length::Fixed(110.0)))
+                        .width(Length::Fill)
+                        .padding(4)
+                        .style(move |_| container::Style {
+                            background: Some(Background::Color(c(p.raised))),
+                            border: Border {
+                                color: c(p.line),
+                                width: 1.0,
+                                radius: Radius::from(8.0),
+                            },
+                            ..container::Style::default()
+                        }),
+                )
+                .push(
+                    text("Size & style (Bold / Italic / Underline)")
+                        .size(11.5)
+                        .color(c(p.secondary)),
+                )
+                .push(size_style_row)
+                .push(text("Alignment").size(11.5).color(c(p.secondary)))
+                .push(align_row)
+                .push(text("Text color").size(11.5).color(c(p.secondary)))
+                .push(swatch_row)
+                .push(h_divider(p))
+                .push(
+                    text("Find & replace")
+                        .size(12)
+                        .font(ui_font(Weight::Semibold))
+                        .color(c(p.ink)),
+                )
+                .push(
+                    text_input("Find text on page…", &self.edit_find)
+                        .on_input(Message::EditFindChanged)
+                        .padding([6, 8])
+                        .size(12),
+                )
+                .push(
+                    text_input("Replace with…", &self.edit_replace)
+                        .on_input(Message::EditReplaceChanged)
+                        .padding([6, 8])
+                        .size(12),
+                )
+                .push(
+                    button(centered_child(
+                        text("Replace text").size(12.5).color(c(p.ink)),
+                    ))
+                    .width(Length::Fill)
+                    .height(Length::Fixed(32.0))
+                    .style(move |_, status| outline_btn_style(p, status))
+                    .on_press(Message::ReplacePageTextEdit),
+                )
+                .push(h_divider(p))
+                .push(
+                    Row::new()
+                        .align_y(Vertical::Center)
+                        .push(
+                            text("Selected text")
+                                .size(12)
+                                .font(ui_font(Weight::Semibold))
+                                .color(c(p.ink)),
+                        )
+                        .push(Space::new().width(Length::Fill))
+                        .push(
+                            button(text("Reload lines").size(11.5).color(c(p.accent)))
+                                .padding([2, 6])
+                                .style(move |_, _| transparent_btn_style(p.accent))
+                                .on_press(Message::LoadPageTextToEditor),
+                        ),
+                )
+                .push(if let Some(inline) = &self.inline_edit {
+                    let max_insp = (self.viewport_width * 0.48).clamp(260.0, 560.0);
+                    let eff_insp_w = self.inspector_width.clamp(240.0, max_insp);
+                    let wrap_w = (eff_insp_w - 44.0).max(120.0);
+                    let line_count = canvas_overlay::wrap_text_lines(&inline.text, wrap_w, 12.5)
+                        .len()
+                        .max(1);
+                    let editor_h = (line_count as f32 * 19.0 + 18.0).clamp(38.0, 240.0);
+                    Element::from(
+                        Column::new()
+                            .spacing(6)
+                            .push(
+                                text_editor(&self.selected_line_content)
+                                    .placeholder("Edit selected text…")
+                                    .on_action(Message::SelectedLineEditorAction)
+                                    .height(Length::Fixed(editor_h))
+                                    .size(12.5),
+                            )
+                            .push(
+                                Row::new()
+                                    .spacing(6)
+                                    .push(
+                                        button(centered_child(
+                                            text("Apply change")
+                                                .size(12.5)
+                                                .font(ui_font(Weight::Semibold))
+                                                .color(Color::WHITE),
+                                        ))
+                                        .width(Length::Fill)
+                                        .height(Length::Fixed(32.0))
+                                        .style(move |_, status| primary_btn_style(p, status))
+                                        .on_press(Message::CommitInlineEdit),
+                                    )
+                                    .push(
+                                        button(centered_child(
+                                            text("Cancel").size(12).color(c(p.ink)),
+                                        ))
+                                        .width(Length::Fixed(72.0))
+                                        .height(Length::Fixed(32.0))
+                                        .style(move |_, status| outline_btn_style(p, status))
+                                        .on_press(Message::CancelInlineEdit),
+                                    ),
+                            ),
+                    )
+                } else {
+                    Element::from(
+                        container(
+                            text("Click any outlined line on the page to edit it in place. Only that line changes — the rest of the page stays untouched.")
+                                .size(11.5)
+                                .color(c(p.secondary)),
+                        )
+                        .width(Length::Fill)
+                        .padding(10)
+                        .style(move |_| container::Style {
+                            background: Some(Background::Color(c(p.raised))),
+                            border: Border {
+                                color: c(p.line),
+                                width: 1.0,
+                                radius: Radius::from(8.0),
+                            },
+                            ..container::Style::default()
+                        }),
+                    )
+                })
+                .push(
+                    button(centered_child(
+                        text("Insert as text box").size(12.5).color(c(p.ink)),
+                    ))
+                    .width(Length::Fill)
+                    .height(Length::Fixed(32.0))
+                    .style(move |_, status| outline_btn_style(p, status))
+                    .on_press(Message::InsertTextBox),
+                )
+                .push(
+                    Row::new()
+                        .spacing(8)
+                        .push(
+                            button(centered_child(text("Undo").size(12).color(c(p.ink))))
+                                .width(Length::Fill)
+                                .height(Length::Fixed(30.0))
+                                .style(move |_, status| outline_btn_style(p, status))
+                                .on_press(Message::UndoEdit),
+                        )
+                        .push(
+                            button(centered_child(text("Redo").size(12).color(c(p.ink))))
+                                .width(Length::Fill)
+                                .height(Length::Fixed(30.0))
+                                .style(move |_, status| outline_btn_style(p, status))
+                                .on_press(Message::RedoEdit),
+                        ),
+                );
+
+            let max_insp = (self.viewport_width * 0.48).clamp(260.0, 560.0);
+            let eff_insp_w = self.inspector_width.clamp(240.0, max_insp);
+            let splitter = iced::widget::canvas(InspectorSplitter {
+                line_color: c(p.line),
+                accent_color: c(p.accent),
+            })
+            .width(Length::Fixed(6.0))
+            .height(Length::Fill);
+
+            let panel_body = container(
+                Column::new()
+                    .width(Length::Fixed(eff_insp_w))
+                    .height(Length::Fill)
+                    .padding(10)
+                    .spacing(6)
+                    .push(
+                        Row::new()
+                            .align_y(Vertical::Center)
+                            .push(
+                                text(title)
+                                    .size(17)
+                                    .font(ui_font(Weight::Semibold))
+                                    .color(c(p.ink)),
+                            )
+                            .push(Space::new().width(Length::Fill))
+                            .push(
+                                button(svg_icon("close", p.secondary, 16.0, false))
+                                    .style(move |_, status| icon_btn_style(p, status))
+                                    .on_press(Message::SetWorkspaceMode(WorkspaceMode::Read)),
+                            ),
+                    )
+                    .push(
+                        scrollable(container(editor_col).padding(Padding {
+                            top: 0.0,
+                            right: 10.0,
+                            bottom: 0.0,
+                            left: 0.0,
+                        }))
+                        .height(Length::Fill),
+                    ),
+            )
+            .height(Length::Fill)
+            .style(move |_| panel_style(p.panel));
+
+            return Row::new()
+                .push(splitter)
+                .push(panel_body)
+                .height(Length::Fill)
+                .into();
+        }
         let body = match self.workspace_mode {
             WorkspaceMode::Edit => {
                 "Click text on the page to change it. The original layout stays fixed."
@@ -4178,7 +5000,7 @@ impl RustBatUi {
                     }),
                 )
                 .push(text("Three curved pages frame a bat in the space between them. Both the symbol and wordmark are editable vectors.").size(13).color(c(p.secondary)))
-                .push(text("Version v1.0.0-rc.1 · Apache-2.0 License").size(12).color(c(p.secondary)))
+                .push(text("Version v1.0.0-rc.2 · Apache-2.0 License").size(12).color(c(p.secondary)))
                 .push(
                     Row::new()
                         .spacing(8)
@@ -4264,7 +5086,7 @@ impl RustBatUi {
                 Column::new()
                     .spacing(12)
                     .push(
-                        text_input("Find a document or tool…", &self.search_query)
+                        text_input("Find a document or toolâ€¦", &self.search_query)
                             .on_input(Message::SearchQueryChanged)
                             .padding(10),
                     )
@@ -4291,7 +5113,7 @@ impl RustBatUi {
                 let mut content = Column::new()
                     .spacing(10)
                     .push(
-                        text_input("Search document text…", &self.search_query)
+                        text_input("Search document textâ€¦", &self.search_query)
                             .on_input(Message::SearchQueryChanged)
                             .padding(10),
                     )
@@ -4658,6 +5480,105 @@ fn v_divider<'a>(p: Palette, h: f32) -> Element<'a, Message> {
     container(Space::new().width(1).height(h))
         .style(move |_| panel_style(p.line))
         .into()
+}
+
+struct InspectorSplitter {
+    line_color: Color,
+    accent_color: Color,
+}
+
+#[derive(Default)]
+struct SplitterState {
+    dragging: bool,
+    last_x: f32,
+}
+
+impl iced::widget::canvas::Program<Message> for InspectorSplitter {
+    type State = SplitterState;
+
+    fn update(
+        &self,
+        state: &mut SplitterState,
+        event: &iced::widget::canvas::Event,
+        bounds: iced::Rectangle,
+        cursor: iced::mouse::Cursor,
+    ) -> Option<iced::widget::canvas::Action<Message>> {
+        use iced::mouse;
+        use iced::widget::canvas::{Action, Event};
+        match event {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                if let Some(pos) = cursor.position_in(bounds) {
+                    state.dragging = true;
+                    state.last_x = pos.x + bounds.x;
+                    return Some(Action::capture());
+                }
+                None
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                if state.dragging {
+                    state.dragging = false;
+                    return Some(Action::request_redraw());
+                }
+                None
+            }
+            Event::Mouse(mouse::Event::CursorMoved { position }) if state.dragging => {
+                let dx = position.x - state.last_x;
+                state.last_x = position.x;
+                if dx.abs() > 0.0 {
+                    Some(Action::publish(Message::ResizeInspector(dx)))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn draw(
+        &self,
+        state: &SplitterState,
+        renderer: &iced::Renderer,
+        _theme: &iced::Theme,
+        bounds: iced::Rectangle,
+        cursor: iced::mouse::Cursor,
+    ) -> Vec<iced::widget::canvas::Geometry> {
+        use iced::widget::canvas::Frame;
+        let mut frame = Frame::new(renderer, bounds.size());
+        let hovered = cursor.is_over(bounds);
+        frame.fill_rectangle(
+            iced::Point::new(2.5, 0.0),
+            iced::Size::new(1.0, bounds.height),
+            if state.dragging || hovered {
+                self.accent_color
+            } else {
+                self.line_color
+            },
+        );
+        let grip_y = (bounds.height - 36.0).max(0.0) / 2.0;
+        frame.fill_rectangle(
+            iced::Point::new(1.5, grip_y),
+            iced::Size::new(3.0, 36.0),
+            if state.dragging || hovered {
+                self.accent_color
+            } else {
+                self.line_color
+            },
+        );
+        vec![frame.into_geometry()]
+    }
+
+    fn mouse_interaction(
+        &self,
+        state: &SplitterState,
+        bounds: iced::Rectangle,
+        cursor: iced::mouse::Cursor,
+    ) -> iced::mouse::Interaction {
+        if state.dragging || cursor.is_over(bounds) {
+            iced::mouse::Interaction::ResizingHorizontally
+        } else {
+            iced::mouse::Interaction::default()
+        }
+    }
 }
 
 #[cfg(test)]

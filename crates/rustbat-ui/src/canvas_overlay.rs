@@ -34,6 +34,35 @@ pub enum CanvasTextEdit {
 }
 
 #[derive(Debug, Clone)]
+pub struct ClickableTextLine {
+    pub text: String,
+    pub norm_rect: [f32; 4],
+    pub font_size_pt: f32,
+    pub op_indices: Vec<usize>,
+    pub origin_pdf: [f32; 2],
+    pub width_pt: f32,
+    pub font_family: String,
+    pub bold: bool,
+    pub italic: bool,
+    pub rgb: [u8; 3],
+}
+
+#[derive(Debug, Clone)]
+pub struct InlineEditState {
+    pub norm_rect: [f32; 4],
+    pub text: String,
+    pub font_size: f32,
+    pub rgb: [u8; 3],
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub font_family_name: Option<String>,
+    pub op_indices: Vec<usize>,
+    pub origin_pdf: [f32; 2],
+    pub width_pt: f32,
+}
+
+#[derive(Debug, Clone)]
 pub enum CanvasAction {
     AddMark(Mark),
     UpdateEditingText(CanvasTextEdit),
@@ -43,6 +72,13 @@ pub enum CanvasAction {
     ActivateTextBox(usize),
     ResizeMark { index: usize, bottom_right: Point },
     MoveMark { index: usize, delta: Vector },
+    SelectTextLine(usize),
+    SelectTextLines(Vec<usize>),
+    StartInlineSelect([f32; 4]),
+    InlineTextEdit(CanvasTextEdit),
+    FocusInlineCanvas,
+    CommitInlineEdit,
+    CancelInlineEdit,
     ClearEditing,
 }
 
@@ -54,6 +90,7 @@ pub struct State {
     erasing: bool,
     resizing: Option<usize>,
     moving: Option<(usize, Point)>,
+    selecting_region: Option<(Point, Point)>,
 }
 
 /// Program borrowing persisted per-page marks from `OpenTab`.
@@ -62,6 +99,10 @@ pub struct CanvasOverlay<'a, Message> {
     pub marks: &'a [Mark],
     pub selected: Option<usize>,
     pub editing: Option<usize>,
+    pub edit_mode: bool,
+    pub text_lines: &'a [ClickableTextLine],
+    pub inline_edit: Option<&'a InlineEditState>,
+    pub inline_keyboard_active: bool,
     pub on_action: fn(CanvasAction) -> Message,
 }
 
@@ -260,28 +301,38 @@ impl<Message> Program<Message> for CanvasOverlay<'_, Message> {
             modifiers,
             ..
         }) = event
-            && self.editing.is_some()
+            && ((self.inline_edit.is_some() && self.inline_keyboard_active)
+                || self.editing.is_some())
         {
+            let is_inline = self.inline_edit.is_some() && self.inline_keyboard_active;
             match key {
                 Key::Named(Named::Escape) => {
-                    return Some(Action::publish((self.on_action)(
-                        CanvasAction::UpdateEditingText(CanvasTextEdit::Finish),
-                    )));
+                    return Some(Action::publish((self.on_action)(if is_inline {
+                        CanvasAction::CancelInlineEdit
+                    } else {
+                        CanvasAction::UpdateEditingText(CanvasTextEdit::Finish)
+                    })));
                 }
                 Key::Named(Named::Backspace) => {
-                    return Some(Action::publish((self.on_action)(
-                        CanvasAction::UpdateEditingText(CanvasTextEdit::Backspace),
-                    )));
+                    return Some(Action::publish((self.on_action)(if is_inline {
+                        CanvasAction::InlineTextEdit(CanvasTextEdit::Backspace)
+                    } else {
+                        CanvasAction::UpdateEditingText(CanvasTextEdit::Backspace)
+                    })));
                 }
                 Key::Named(Named::Enter) => {
-                    return Some(Action::publish((self.on_action)(
-                        CanvasAction::UpdateEditingText(CanvasTextEdit::Newline),
-                    )));
+                    return Some(Action::publish((self.on_action)(if is_inline {
+                        CanvasAction::InlineTextEdit(CanvasTextEdit::Newline)
+                    } else {
+                        CanvasAction::UpdateEditingText(CanvasTextEdit::Newline)
+                    })));
                 }
                 Key::Named(Named::Space) => {
-                    return Some(Action::publish((self.on_action)(
-                        CanvasAction::UpdateEditingText(CanvasTextEdit::Char(' ')),
-                    )));
+                    return Some(Action::publish((self.on_action)(if is_inline {
+                        CanvasAction::InlineTextEdit(CanvasTextEdit::Char(' '))
+                    } else {
+                        CanvasAction::UpdateEditingText(CanvasTextEdit::Char(' '))
+                    })));
                 }
                 _ => {
                     if !modifiers.control()
@@ -289,9 +340,11 @@ impl<Message> Program<Message> for CanvasOverlay<'_, Message> {
                         && let Some(s) = text
                         && let Some(ch) = s.chars().find(|ch| !ch.is_control())
                     {
-                        return Some(Action::publish((self.on_action)(
-                            CanvasAction::UpdateEditingText(CanvasTextEdit::Char(ch)),
-                        )));
+                        return Some(Action::publish((self.on_action)(if is_inline {
+                            CanvasAction::InlineTextEdit(CanvasTextEdit::Char(ch))
+                        } else {
+                            CanvasAction::UpdateEditingText(CanvasTextEdit::Char(ch))
+                        })));
                     }
                 }
             }
@@ -304,6 +357,53 @@ impl<Message> Program<Message> for CanvasOverlay<'_, Message> {
             state.erasing = false;
             state.resizing = None;
             state.moving = None;
+            if let Some((start, end)) = state.selecting_region.take() {
+                let r = normalized_rect(start, end);
+                if bounds.width > 1.0 && bounds.height > 1.0 {
+                    if r.width < 8.0 && r.height < 8.0 {
+                        let nx = start.x / bounds.width;
+                        let ny = start.y / bounds.height;
+                        if let Some((line_idx, _)) =
+                            self.text_lines.iter().enumerate().find(|(_, line)| {
+                                nx >= line.norm_rect[0] - 0.006
+                                    && nx <= line.norm_rect[2] + 0.006
+                                    && ny >= line.norm_rect[1] - 0.006
+                                    && ny <= line.norm_rect[3] + 0.006
+                            })
+                        {
+                            return Some(Action::publish((self.on_action)(
+                                CanvasAction::SelectTextLine(line_idx),
+                            )));
+                        }
+                    } else {
+                        let nx1 = (r.x / bounds.width).clamp(0.0, 1.0);
+                        let ny1 = (r.y / bounds.height).clamp(0.0, 1.0);
+                        let nx2 = ((r.x + r.width) / bounds.width).clamp(0.0, 1.0);
+                        let ny2 = ((r.y + r.height) / bounds.height).clamp(0.0, 1.0);
+                        let hits: Vec<usize> = self
+                            .text_lines
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, line)| {
+                                let lr = line.norm_rect;
+                                let overlaps =
+                                    lr[2] >= nx1 && lr[0] <= nx2 && lr[3] >= ny1 && lr[1] <= ny2;
+                                overlaps.then_some(i)
+                            })
+                            .collect();
+                        if hits.len() == 1 {
+                            return Some(Action::publish((self.on_action)(
+                                CanvasAction::SelectTextLine(hits[0]),
+                            )));
+                        } else if hits.len() > 1 {
+                            return Some(Action::publish((self.on_action)(
+                                CanvasAction::SelectTextLines(hits),
+                            )));
+                        }
+                    }
+                }
+                return Some(Action::request_redraw());
+            }
             if let Some(mut mark) = state.drawing.take() {
                 if mark.tool == Tool::TextBox {
                     let a = mark.points[0];
@@ -336,16 +436,43 @@ impl<Message> Program<Message> for CanvasOverlay<'_, Message> {
                 }
                 match self.tool {
                     Tool::Select => {
+                        if let Some(inline) = self.inline_edit {
+                            let r = Rectangle::new(
+                                Point::new(
+                                    inline.norm_rect[0] * bounds.width,
+                                    inline.norm_rect[1] * bounds.height,
+                                ),
+                                Size::new(
+                                    (inline.norm_rect[2] - inline.norm_rect[0]) * bounds.width,
+                                    (inline.norm_rect[3] - inline.norm_rect[1]) * bounds.height,
+                                ),
+                            );
+                            if !point_in_rect(point, r, 4.0) {
+                                return Some(Action::publish((self.on_action)(
+                                    CanvasAction::CommitInlineEdit,
+                                )));
+                            }
+                            return Some(Action::publish((self.on_action)(
+                                CanvasAction::FocusInlineCanvas,
+                            )));
+                        }
                         if let Some((i, _)) =
                             self.marks.iter().enumerate().rev().find(|(_, m)| {
                                 is_resizable(m.tool) && mark_hits_point(m, point, 6.0)
                             })
                         {
                             state.moving = Some((i, point));
+                            Some(Action::publish((self.on_action)(CanvasAction::SelectAt(
+                                point,
+                            ))))
+                        } else if self.edit_mode {
+                            state.selecting_region = Some((point, point));
+                            Some(Action::request_redraw())
+                        } else {
+                            Some(Action::publish((self.on_action)(CanvasAction::SelectAt(
+                                point,
+                            ))))
                         }
-                        Some(Action::publish((self.on_action)(CanvasAction::SelectAt(
-                            point,
-                        ))))
                     }
                     Tool::Note => Some(Action::publish((self.on_action)(
                         CanvasAction::ActivateOrCreateNote(point),
@@ -371,6 +498,25 @@ impl<Message> Program<Message> for CanvasOverlay<'_, Message> {
                         }
                     }
                     Tool::Eraser => {
+                        if let Some(inline) = self.inline_edit {
+                            let r = Rectangle::new(
+                                Point::new(
+                                    inline.norm_rect[0] * bounds.width,
+                                    inline.norm_rect[1] * bounds.height,
+                                ),
+                                Size::new(
+                                    ((inline.norm_rect[2] - inline.norm_rect[0]) * bounds.width)
+                                        .max(16.0),
+                                    ((inline.norm_rect[3] - inline.norm_rect[1]) * bounds.height)
+                                        .max(18.0),
+                                ),
+                            );
+                            if point_in_rect(point, r, 10.0) {
+                                return Some(Action::publish((self.on_action)(
+                                    CanvasAction::CancelInlineEdit,
+                                )));
+                            }
+                        }
                         state.erasing = true;
                         Some(Action::publish((self.on_action)(CanvasAction::EraseAt(
                             point,
@@ -407,6 +553,10 @@ impl<Message> Program<Message> for CanvasOverlay<'_, Message> {
                         })));
                     }
                     return None;
+                }
+                if let Some((_, end)) = &mut state.selecting_region {
+                    *end = point;
+                    return Some(Action::request_redraw());
                 }
                 if self.tool == Tool::Eraser && state.erasing {
                     if self
@@ -449,7 +599,7 @@ impl<Message> Program<Message> for CanvasOverlay<'_, Message> {
         renderer: &Renderer,
         _theme: &Theme,
         bounds: Rectangle,
-        _cursor: mouse::Cursor,
+        cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
         for (i, mark) in self.marks.iter().enumerate() {
@@ -462,6 +612,147 @@ impl<Message> Program<Message> for CanvasOverlay<'_, Message> {
         }
         if let Some(mark) = &state.drawing {
             draw_mark(&mut frame, mark, false, false);
+        }
+        if self.edit_mode
+            && self.inline_edit.is_none()
+            && let Some(pos) = cursor.position_in(bounds)
+            && bounds.width > 1.0
+            && bounds.height > 1.0
+        {
+            let nx = pos.x / bounds.width;
+            let ny = pos.y / bounds.height;
+            if let Some(line) = self.text_lines.iter().find(|line| {
+                nx >= line.norm_rect[0] - 0.004
+                    && nx <= line.norm_rect[2] + 0.004
+                    && ny >= line.norm_rect[1] - 0.004
+                    && ny <= line.norm_rect[3] + 0.004
+            }) {
+                let r = Rectangle::new(
+                    Point::new(
+                        line.norm_rect[0] * bounds.width,
+                        line.norm_rect[1] * bounds.height,
+                    ),
+                    Size::new(
+                        ((line.norm_rect[2] - line.norm_rect[0]) * bounds.width).max(12.0),
+                        ((line.norm_rect[3] - line.norm_rect[1]) * bounds.height).max(12.0),
+                    ),
+                );
+                frame.stroke(
+                    &Path::rectangle(r.position(), r.size()),
+                    Stroke {
+                        style: canvas::Style::Solid(Color::from_rgba8(37, 99, 235, 0.72)),
+                        width: 1.25,
+                        ..Stroke::default()
+                    },
+                );
+            }
+        }
+        if let Some((start, end)) = state.selecting_region {
+            let r = normalized_rect(start, end);
+            if r.width >= 8.0 || r.height >= 8.0 {
+                if bounds.width > 1.0 && bounds.height > 1.0 {
+                    let nx1 = (r.x / bounds.width).clamp(0.0, 1.0);
+                    let ny1 = (r.y / bounds.height).clamp(0.0, 1.0);
+                    let nx2 = ((r.x + r.width) / bounds.width).clamp(0.0, 1.0);
+                    let ny2 = ((r.y + r.height) / bounds.height).clamp(0.0, 1.0);
+                    for line in self.text_lines {
+                        let lr = line.norm_rect;
+                        if lr[2] >= nx1 && lr[0] <= nx2 && lr[3] >= ny1 && lr[1] <= ny2 {
+                            let hrect = Rectangle::new(
+                                Point::new(lr[0] * bounds.width, lr[1] * bounds.height),
+                                Size::new(
+                                    ((lr[2] - lr[0]) * bounds.width).max(12.0),
+                                    ((lr[3] - lr[1]) * bounds.height).max(12.0),
+                                ),
+                            );
+                            frame.fill_rectangle(
+                                hrect.position(),
+                                hrect.size(),
+                                Color::from_rgba8(37, 99, 235, 0.16),
+                            );
+                        }
+                    }
+                }
+                frame.fill_rectangle(r.position(), r.size(), Color::from_rgba8(37, 99, 235, 0.12));
+                frame.stroke(
+                    &Path::rectangle(r.position(), r.size()),
+                    Stroke {
+                        style: canvas::Style::Solid(Color::from_rgb8(37, 99, 235)),
+                        width: 1.5,
+                        ..Stroke::default()
+                    },
+                );
+            }
+        }
+        if let Some(inline) = self.inline_edit {
+            let r = Rectangle::new(
+                Point::new(
+                    inline.norm_rect[0] * bounds.width,
+                    inline.norm_rect[1] * bounds.height,
+                ),
+                Size::new(
+                    ((inline.norm_rect[2] - inline.norm_rect[0]) * bounds.width).max(16.0),
+                    ((inline.norm_rect[3] - inline.norm_rect[1]) * bounds.height).max(18.0),
+                ),
+            );
+            let fg = Color::from_rgb8(inline.rgb[0], inline.rgb[1], inline.rgb[2]);
+            let border_color = Color::from_rgb8(37, 99, 235);
+            let font_size = inline.font_size.max(8.0);
+            let line_h = font_size * 1.3;
+            let preview = if inline.text.is_empty() {
+                "|".to_string()
+            } else {
+                format!("{}|", inline.text)
+            };
+            let lines = wrap_text_lines(&preview, (r.width - 6.0).max(16.0), font_size);
+            let eff_h = (lines.len() as f32 * line_h + 6.0).max(r.height);
+            let draw_rect = Rectangle::new(r.position(), Size::new(r.width, eff_h));
+            frame.fill_rectangle(draw_rect.position(), draw_rect.size(), Color::WHITE);
+            frame.stroke(
+                &Path::rectangle(draw_rect.position(), draw_rect.size()),
+                Stroke {
+                    style: canvas::Style::Solid(border_color),
+                    width: 1.5,
+                    ..Stroke::default()
+                },
+            );
+            let mut preview_font = match inline.font_family_name.as_deref() {
+                Some(name) if !name.is_empty() => iced::Font::with_name(intern_font_name(name)),
+                _ => iced::Font::DEFAULT,
+            };
+            if inline.bold {
+                preview_font.weight = iced::font::Weight::Bold;
+            }
+            if inline.italic {
+                preview_font.style = iced::font::Style::Italic;
+            }
+            for (li, line) in lines.iter().enumerate() {
+                let y = draw_rect.y + 3.0 + li as f32 * line_h;
+                frame.fill_text(Text {
+                    content: line.clone(),
+                    position: Point::new(draw_rect.x + 3.0, y),
+                    color: fg,
+                    size: font_size.into(),
+                    font: preview_font,
+                    ..Text::default()
+                });
+                if inline.underline && !line.is_empty() && line != "|" {
+                    let uw = line.trim_end_matches('|').len() as f32 * font_size * 0.56;
+                    if uw > 1.0 {
+                        frame.stroke(
+                            &Path::line(
+                                Point::new(draw_rect.x + 3.0, y + font_size + 1.0),
+                                Point::new(draw_rect.x + 3.0 + uw, y + font_size + 1.0),
+                            ),
+                            Stroke {
+                                style: canvas::Style::Solid(fg),
+                                width: 1.0,
+                                ..Stroke::default()
+                            },
+                        );
+                    }
+                }
+            }
         }
         vec![frame.into_geometry()]
     }
@@ -623,6 +914,20 @@ fn draw_mark(frame: &mut Frame, mark: &Mark, selected: bool, editing: bool) {
         }
         Tool::Select | Tool::Eraser => {}
     }
+}
+
+fn intern_font_name(name: &str) -> &'static str {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<String, &'static str>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&s) = map.get(name) {
+        return s;
+    }
+    let leaked: &'static str = Box::leak(name.to_owned().into_boxed_str());
+    map.insert(name.to_owned(), leaked);
+    leaked
 }
 
 fn draw_resize_handle(frame: &mut Frame, rect: Rectangle, accent: Color) {

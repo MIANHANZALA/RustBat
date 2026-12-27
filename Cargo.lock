@@ -3748,7 +3748,7 @@ dependencies = [
 
 [[package]]
 name = "rustbat-annotations"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 dependencies = [
  "lopdf",
  "serde",
@@ -3757,7 +3757,7 @@ dependencies = [
 
 [[package]]
 name = "rustbat-app"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 dependencies = [
  "iced",
  "lopdf",
@@ -3784,7 +3784,7 @@ dependencies = [
 
 [[package]]
 name = "rustbat-batch"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 dependencies = [
  "rayon",
  "serde",
@@ -3792,7 +3792,7 @@ dependencies = [
 
 [[package]]
 name = "rustbat-convert"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 dependencies = [
  "lopdf",
  "png 0.18.1",
@@ -3803,7 +3803,7 @@ dependencies = [
 
 [[package]]
 name = "rustbat-core"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 dependencies = [
  "serde",
  "thiserror 2.0.24",
@@ -3814,21 +3814,23 @@ dependencies = [
 
 [[package]]
 name = "rustbat-design"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 
 [[package]]
 name = "rustbat-editor"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 dependencies = [
+ "fontdb",
  "lopdf",
  "rustbat-pdf",
  "serde",
  "thiserror 2.0.24",
+ "ttf-parser",
 ]
 
 [[package]]
 name = "rustbat-forms"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 dependencies = [
  "lopdf",
  "serde",
@@ -3838,7 +3840,7 @@ dependencies = [
 
 [[package]]
 name = "rustbat-ocr"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 dependencies = [
  "lopdf",
  "ocrs",
@@ -3850,7 +3852,7 @@ dependencies = [
 
 [[package]]
 name = "rustbat-pdf"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 dependencies = [
  "lopdf",
  "serde",
@@ -3859,7 +3861,7 @@ dependencies = [
 
 [[package]]
 name = "rustbat-platform"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 dependencies = [
  "png 0.18.1",
  "thiserror 2.0.24",
@@ -3868,7 +3870,7 @@ dependencies = [
 
 [[package]]
 name = "rustbat-render"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 dependencies = [
  "hayro",
  "lru 0.19.2",
@@ -3877,7 +3879,7 @@ dependencies = [
 
 [[package]]
 name = "rustbat-search"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 dependencies = [
  "regex",
  "serde",
@@ -3886,7 +3888,7 @@ dependencies = [
 
 [[package]]
 name = "rustbat-security"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 dependencies = [
  "lopdf",
  "rustbat-pdf",
@@ -3896,7 +3898,7 @@ dependencies = [
 
 [[package]]
 name = "rustbat-signatures"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 dependencies = [
  "cms",
  "const-oid 0.9.6",
@@ -3912,7 +3914,7 @@ dependencies = [
 
 [[package]]
 name = "rustbat-storage"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 dependencies = [
  "redb",
  "serde",
@@ -3922,7 +3924,7 @@ dependencies = [
 
 [[package]]
 name = "rustbat-ui"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 dependencies = [
  "iced",
  "rustbat-annotations",

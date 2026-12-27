@@ -9,7 +9,7 @@ fn main() {
             res.set("FileDescription", "RustBat PDF Workspace");
             res.set("CompanyName", "RustBat Open Source");
             res.set("FileVersion", "1.0.0.0");
-            res.set("ProductVersion", "1.0.0-rc.1");
+            res.set("ProductVersion", "1.0.0-rc.2");
             let _ = res.compile();
         }
     }

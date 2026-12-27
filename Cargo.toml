@@ -21,14 +21,14 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 edition = "2024"
 license = "Apache-2.0"
 rust-version = "1.92"
 repository = "https://github.com/MIANHANZALA/RustBat"
-description = "A modern, open-source PDF reader and editor for Windows, built with Rust. Fast, private and lightweight."
+description = "Free, open-source Adobe Acrobat alternative for Windows built in Rust. Fast, offline PDF editor, reader, annotator & converter."
 authors = ["MIANHANZALA", "RustBat Contributors"]
-keywords = ["pdf", "pdf-reader", "pdf-editor", "windows", "iced"]
+keywords = ["pdf", "pdf-editor", "pdf-reader", "acrobat-alternative", "rust"]
 categories = ["gui", "multimedia", "text-processing"]
 
 [workspace.lints.rust]

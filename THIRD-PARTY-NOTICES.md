@@ -34,6 +34,8 @@ RustBat is a Cargo workspace with 17 first-party crates. Third-party package ver
 | `x509-cert` | 0.2.5 | Apache-2.0 OR MIT |
 | `rcgen` (development/test dependency) | 0.13.2 | MIT OR Apache-2.0 |
 | `winresource` (build dependency) | 0.1.34 | MIT |
+| `fontdb` | 0.23.0 | MIT OR Apache-2.0 |
+| `ttf-parser` | 0.25.1 | MIT OR Apache-2.0 |
 
 The lockfile also includes transitive crates; their individual notices and license texts remain with the corresponding upstream packages. The Cargo registry packages in the lockfile use the crates.io registry source. Review the package metadata and licenses in the exact source distributions when producing a complete binary distribution notice bundle.
 
