@@ -7,7 +7,7 @@ rust-version.workspace = true
 
 [dependencies]
 cms = "0.2"
-const-oid = "0.9"
+const-oid = "0.10"
 der = { version = "0.7", features = ["alloc", "oid", "pem"] }
 p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
 serde = { version = "1", features = ["derive"] }
