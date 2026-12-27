@@ -8,7 +8,7 @@ rust-version.workspace = true
 [dependencies]
 lopdf = "0.48.0"
 ocrs = "0.10"
-rten = "0.21"
+rten = "0.28"
 rten-imageproc = "0.21"
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
